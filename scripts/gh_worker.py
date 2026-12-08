@@ -680,9 +680,9 @@ def build_ytdlp_cmd(
     is_manifest = parsed_path.endswith((".m3u8", ".m3u", ".mpd"))
     is_php_endpoint = parsed_path.endswith((".php", ".php5", ".phtml", ".ashx"))
     is_single_use_php = (
-        is_php_endpoint
-        or "remote_control.php" in url_low
-        or "acctoken=" in url_low
+        "acctoken=" in url_low
+        or "one_time=" in url_low
+        or "once=1" in url_low
     )
 
     if use_aria2 and aria2_conns > 1 and not is_manifest and not is_single_use_php and shutil.which("aria2c"):
@@ -881,6 +881,8 @@ def _is_non_downloader_ytdlp_error(stderr_text: str) -> bool:
         "No video formats found",
         "Video unavailable",
         "Requested format is not available",
+        "HTTP Error 404:",
+        "HTTP Error 410:",
     )
     return any(m in stderr_text for m in markers)
 
@@ -1157,7 +1159,21 @@ def extract_media_urls_from_html(
     if not html:
         return []
     eff_target = target_height if (target_height and target_height > 0) else 1080
-    clean_html = re.sub(r'\\+(["\'/])', r'\1', html).replace("&amp;", "&")
+    clean_html = html
+    for _ in range(3):
+        prev = clean_html
+        clean_html = (
+            clean_html
+            .replace("\\u002f", "/").replace("\\u002F", "/")
+            .replace("\\u0022", '"').replace("\\u0027", "'")
+            .replace("\\x2f", "/").replace("\\x2F", "/")
+            .replace("\\x22", '"').replace("\\x27", "'")
+            .replace("&quot;", '"').replace("&#34;", '"').replace("&#x22;", '"')
+            .replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+        )
+        clean_html = re.sub(r'\\+(["\'/])', r'\1', clean_html)
+        if clean_html == prev:
+            break
 
     ad_hosts = (
         "doubleclick", "googlesyndication", "exoclick", "juicyads",
@@ -1171,31 +1187,41 @@ def extract_media_urls_from_html(
 
     raw_items: List[Tuple[str, str]] = []
 
-    # 1. <source ... src="..." ...>
+    # 1. <source ... src="..." ...> (quoted or unquoted src)
     for m in re.finditer(r'<source\b([^>]+)>', clean_html, re.IGNORECASE):
         attrs = m.group(1)
-        m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        m_src = re.search(r'\bsrc\s*=\s*(?:["\']([^"\']+)["\']|([^\s>"\']+))', attrs, re.IGNORECASE)
         if not m_src:
+            continue
+        src_val = (m_src.group(1) or m_src.group(2) or "").strip()
+        if not src_val:
             continue
         hint_parts: List[str] = []
         for attr_name in ("label", "res", "title", "size", "data-res", "data-quality"):
-            m_attr = re.search(rf'\b{attr_name}\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            m_attr = re.search(rf'\b{attr_name}\s*=\s*(?:["\']([^"\']+)["\']|([^\s>"\']+))', attrs, re.IGNORECASE)
             if m_attr:
-                hint_parts.append(m_attr.group(1))
-        raw_items.append((m_src.group(1), " ".join(hint_parts)))
+                val = (m_attr.group(1) or m_attr.group(2) or "").strip()
+                if val:
+                    hint_parts.append(val)
+        raw_items.append((src_val, " ".join(hint_parts)))
 
-    # 2. <video ... src="...">
+    # 2. <video ... src="..."> (quoted or unquoted src)
     for m in re.finditer(r'<video\b([^>]+)>', clean_html, re.IGNORECASE):
         attrs = m.group(1)
-        m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        m_src = re.search(r'\bsrc\s*=\s*(?:["\']([^"\']+)["\']|([^\s>"\']+))', attrs, re.IGNORECASE)
         if not m_src:
+            continue
+        src_val = (m_src.group(1) or m_src.group(2) or "").strip()
+        if not src_val:
             continue
         hint_parts = []
         for attr_name in ("label", "res", "title", "size", "data-res"):
-            m_attr = re.search(rf'\b{attr_name}\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            m_attr = re.search(rf'\b{attr_name}\s*=\s*(?:["\']([^"\']+)["\']|([^\s>"\']+))', attrs, re.IGNORECASE)
             if m_attr:
-                hint_parts.append(m_attr.group(1))
-        raw_items.append((m_src.group(1), " ".join(hint_parts)))
+                val = (m_attr.group(1) or m_attr.group(2) or "").strip()
+                if val:
+                    hint_parts.append(val)
+        raw_items.append((src_val, " ".join(hint_parts)))
 
     # 3. Quoted direct media URLs inside inline player scripts
     for m in re.finditer(
@@ -1242,6 +1268,157 @@ def extract_media_urls_from_html(
     return [(h, u) for h, _fps, u in ranked]
 
 
+def resolve_media_from_page_http(
+    target_url: str,
+    referer: Optional[str] = None,
+    cookies: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    target_height: int = 1080,
+    exclude_url: str = "",
+) -> Optional[Dict[str, Any]]:
+    if not target_url or not is_ssrf_safe_url(target_url):
+        return None
+
+    max_bytes = 1024 * 1024  # 1 MiB cap
+    headers: Dict[str, str] = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": referer or target_url,
+    }
+    if cookies:
+        headers["Cookie"] = cookies
+
+    def _is_text_like_ct(ct_val: str) -> bool:
+        low = (ct_val or "").split(";", 1)[0].strip().lower()
+        if not low:
+            return True
+        return (
+            low.startswith("text/")
+            or "application/xhtml" in low
+            or "application/javascript" in low
+            or "application/x-javascript" in low
+            or "application/json" in low
+        )
+
+    def _merge_cookies(base_cookie_str: Optional[str], extra_pairs: List[Tuple[str, str]]) -> str:
+        jar: Dict[str, str] = {}
+        if base_cookie_str:
+            for part in base_cookie_str.split(";"):
+                if "=" in part:
+                    k, v = part.strip().split("=", 1)
+                    if k.strip():
+                        jar[k.strip()] = v.strip()
+        for k, v in extra_pairs:
+            if k and k.strip():
+                jar[k.strip()] = (v or "").strip()
+        return "; ".join(f"{k}={v}" for k, v in jar.items())
+
+    html_text = ""
+    final_url = target_url
+    resp_cookie_pairs: List[Tuple[str, str]] = []
+
+    fetched = False
+    try:
+        from curl_cffi import requests as cffi_requests  # type: ignore
+        resp = None
+        try:
+            resp = cffi_requests.get(
+                target_url,
+                headers=headers,
+                impersonate="chrome",
+                timeout=20,
+                allow_redirects=True,
+                stream=True,
+            )
+            fetched = True
+            final_url = str(getattr(resp, "url", None) or target_url)
+            if not is_ssrf_safe_url(final_url):
+                return None
+            ct_hdr = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
+            if not _is_text_like_ct(ct_hdr):
+                return None
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=32768):
+                if not chunk:
+                    continue
+                remaining = max_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= max_bytes:
+                    break
+            html_text = buf.decode("utf-8", errors="replace")
+            try:
+                if getattr(resp, "cookies", None):
+                    for ck_k, ck_v in resp.cookies.items():
+                        resp_cookie_pairs.append((str(ck_k), str(ck_v)))
+            except Exception:
+                pass
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+    except ImportError:
+        fetched = False
+    except Exception:
+        fetched = False
+
+    if not fetched:
+        ua = (
+            user_agent
+            if (user_agent and "Mozilla" in user_agent and "Mobile" not in user_agent)
+            else "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        urllib_headers = dict(headers)
+        urllib_headers["User-Agent"] = ua
+        try:
+            req = urllib.request.Request(target_url, headers=urllib_headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                final_url = resp.geturl() or target_url
+                if not is_ssrf_safe_url(final_url):
+                    return None
+                ct_hdr = resp.headers.get("Content-Type", "")
+                if not _is_text_like_ct(ct_hdr):
+                    return None
+                raw_bytes = resp.read(max_bytes)
+                html_text = raw_bytes.decode("utf-8", errors="replace")
+                try:
+                    for sc in resp.headers.get_all("Set-Cookie") or []:
+                        first_part = sc.split(";", 1)[0].strip()
+                        if "=" in first_part:
+                            ck_k, ck_v = first_part.split("=", 1)
+                            resp_cookie_pairs.append((ck_k.strip(), ck_v.strip()))
+                except Exception:
+                    pass
+        except Exception:
+            return None
+
+    if not html_text or not is_ssrf_safe_url(final_url):
+        return None
+
+    ranked = extract_media_urls_from_html(html_text, final_url, target_height=target_height)
+    if not ranked:
+        return None
+
+    all_urls: List[str] = []
+    for _h, u in ranked:
+        if u not in all_urls:
+            all_urls.append(u)
+    non_excluded = [u for u in all_urls if not exclude_url or u != exclude_url]
+    urls = (non_excluded if non_excluded else all_urls)[:3]
+    if not urls:
+        return None
+
+    merged_cookies = _merge_cookies(cookies, resp_cookie_pairs)
+    return {
+        "urls": urls,
+        "referer": final_url,
+        "cookies": merged_cookies,
+    }
+
+
 def format_concise_error(
     completeness_err: str,
     primary_stderr: str,
@@ -1253,12 +1430,20 @@ def format_concise_error(
     if rejection_reasons:
         return sanitize_text(f"Rejected invalid download: {'; '.join(rejection_reasons[:2])}")[:380]
 
+    def _strip_boilerplate(line_txt: str) -> str:
+        return re.sub(
+            r'\s*If you believe this is an error,\s*please report this issue on\b.*$',
+            '',
+            line_txt,
+            flags=re.IGNORECASE
+        ).strip()
+
     def _extract_error_lines(text: str) -> List[str]:
         if not text:
             return []
         out: List[str] = []
         for raw_line in text.splitlines():
-            ln = raw_line.strip()
+            ln = _strip_boilerplate(raw_line.strip())
             if not ln:
                 continue
             low = ln.lower()
@@ -1287,8 +1472,8 @@ def format_concise_error(
         if not combined:
             return "Download failed"
         cand_lines = [
-            ln.strip() for ln in combined.splitlines()
-            if ln.strip()
+            _strip_boilerplate(ln.strip()) for ln in combined.splitlines()
+            if _strip_boilerplate(ln.strip())
             and "please consider loading cookies from a file or browser instead" not in ln.lower()
             and "passing cookies as a header is a potential security risk" not in ln.lower()
         ]
@@ -1376,8 +1561,10 @@ def resolve_with_playwright(
     page_url: str,
     cookies: str = "",
     user_agent: str = "",
-    target_height: int = 1080
-) -> Optional[Dict[str, str]]:
+    target_height: int = 1080,
+    referer: str = "",
+    exclude_url: str = ""
+) -> Optional[Dict[str, Any]]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -1449,6 +1636,9 @@ def resolve_with_playwright(
             "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
             "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
         )
+        preview_junk_tokens = (
+            "preview", "thumb", "sprite", "poster", "storyboard", "teaser", "trailer"
+        )
         dns_cache: Dict[str, bool] = {}
 
         def handle_route(route):
@@ -1494,6 +1684,13 @@ def resolve_with_playwright(
         ):
             if not u_target:
                 return
+            try:
+                p_u = urllib.parse.urlparse(u_target)
+                pq_low = f"{p_u.path or ''}?{p_u.query or ''}".lower()
+                if any(jt in pq_low for jt in preview_junk_tokens):
+                    return
+            except Exception:
+                pass
             t_low = u_target.lower()
             is_master = "master.m3u8" in t_low
             is_hls = ".m3u8" in t_low
@@ -1560,44 +1757,59 @@ def resolve_with_playwright(
         def _is_verified_net(s: Dict[str, Any]) -> bool:
             return s.get("status") in (200, 206)
 
+        def _is_fresh(u_val: str) -> bool:
+            return not exclude_url or u_val != exclude_url
+
         for cand_url in valid_urls[:2]:
-            if time.monotonic() - start_time >= 30.0:
+            if time.monotonic() - start_time >= 45.0:
                 break
+            cand_deadline = min(start_time + 45.0, time.monotonic() + 18.0)
+            goto_timeout_ms = min(12000, max(3000, int((cand_deadline - time.monotonic()) * 1000)))
+            goto_referer = (
+                referer
+                if (referer and extract_root_host(referer) == extract_root_host(cand_url))
+                else cand_url
+            )
             try:
-                page.goto(cand_url, wait_until="domcontentloaded", timeout=20000)
+                page.goto(cand_url, wait_until="domcontentloaded", timeout=goto_timeout_ms, referer=goto_referer)
             except Exception:
                 pass
 
-            wait_until_t = min(start_time + 32.0, time.monotonic() + 4.0)
+            wait_until_t = min(cand_deadline, time.monotonic() + 3.0)
             while time.monotonic() < wait_until_t:
-                if any(s["prio"] <= 1 for s in found_streams):
+                if any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
                     break
-                time.sleep(0.5)
+                time.sleep(0.4)
 
-            if not any(s["prio"] <= 5 for s in found_streams) and time.monotonic() - start_time < 28.0:
+            if (
+                not any(_is_verified_net(s) and s["prio"] <= 5 and _is_fresh(s["url"]) for s in found_streams)
+                and time.monotonic() < cand_deadline - 1.5
+            ):
                 for sel in ("video", '[class*="play"]', 'button[aria-label*="Play"]'):
+                    if time.monotonic() >= cand_deadline - 1.0:
+                        break
                     try:
                         loc = page.locator(sel).first
-                        if loc.is_visible(timeout=1000):
+                        if loc.is_visible(timeout=800):
                             loc.click(timeout=1500)
                             break
                     except Exception:
                         pass
-                wait_until_click = min(start_time + 34.0, time.monotonic() + 6.0)
+                wait_until_click = min(cand_deadline, time.monotonic() + 4.0)
                 while time.monotonic() < wait_until_click:
-                    if any(s["prio"] <= 1 for s in found_streams):
+                    if any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
                         break
-                    time.sleep(0.5)
+                    time.sleep(0.4)
 
-            # Inspect ALL non-ad frames in page.frames
-            if not any(_is_verified_net(s) and s["prio"] <= 1 for s in found_streams):
+            # Inspect ALL non-ad frames in page.frames within cand_deadline
+            if not any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
                 try:
                     frames_snapshot = list(page.frames)
                 except Exception:
                     frames_snapshot = []
 
                 for fr in frames_snapshot:
-                    if time.monotonic() - start_time >= 36.0:
+                    if time.monotonic() >= cand_deadline:
                         break
                     try:
                         f_url = (fr.url or "").strip()
@@ -1634,6 +1846,10 @@ def resolve_with_playwright(
                             abs_s = urllib.parse.urljoin(f_url, raw_s).strip().rstrip("\\\"'")
                             if not abs_s.startswith(("http://", "https://")):
                                 continue
+                            p_s = urllib.parse.urlparse(abs_s)
+                            pq_s = f"{p_s.path or ''}?{p_s.query or ''}".lower()
+                            if any(jt in pq_s for jt in preview_junk_tokens):
+                                continue
                             if not is_ssrf_safe_url(abs_s):
                                 continue
                             h_hint, fps_hint = _infer_media_height_and_fps(entry.get("hint") or "")
@@ -1648,65 +1864,106 @@ def resolve_with_playwright(
                         pass
 
                     # 2. One short play-click inside frame if no network stream yet
-                    if not found_streams and time.monotonic() - start_time < 34.0:
+                    if not found_streams and time.monotonic() < cand_deadline - 2.0:
                         try:
                             f_loc = fr.locator('video, [class*="play"], button[aria-label*="Play"]').first
                             if f_loc.is_visible(timeout=800):
                                 f_loc.click(timeout=1500)
-                                time.sleep(1.5)
+                                time.sleep(min(1.5, max(0.2, cand_deadline - time.monotonic())))
                         except Exception:
                             pass
 
                     # 3. Extract unescaped HTML media URLs from frame.content() (capped to 512 KB)
-                    try:
-                        frame_html = (fr.content() or "")[:512 * 1024]
-                        extracted = extract_media_urls_from_html(frame_html, f_url, target_height=eff_target)
-                        for h_val, u_val in extracted:
-                            _, fps_val = _infer_media_height_and_fps(u_val)
-                            dom_html_streams.append({
-                                "url": u_val,
-                                "height": h_val,
-                                "fps": fps_val,
-                                "referer": f_url
-                            })
-                    except Exception:
-                        pass
+                    if time.monotonic() < cand_deadline:
+                        try:
+                            frame_html = (fr.content() or "")[:512 * 1024]
+                            extracted = extract_media_urls_from_html(frame_html, f_url, target_height=eff_target)
+                            for h_val, u_val in extracted:
+                                _, fps_val = _infer_media_height_and_fps(u_val)
+                                dom_html_streams.append({
+                                    "url": u_val,
+                                    "height": h_val,
+                                    "fps": fps_val,
+                                    "referer": f_url
+                                })
+                        except Exception:
+                            pass
 
-            if any(_is_verified_net(s) for s in found_streams) or dom_html_streams:
+            if (
+                any(_is_verified_net(s) and _is_fresh(s["url"]) for s in found_streams)
+                or any(_is_fresh(d["url"]) for d in dom_html_streams)
+            ):
                 break
 
-        verified_net = [s for s in found_streams if _is_verified_net(s)]
-        unverified_net = [s for s in found_streams if not _is_verified_net(s)]
-
-        stream_url = ""
-        ref = page.url or page_url
-
-        if verified_net:
-            verified_net.sort(key=lambda x: (x["prio"], -_infer_media_height_and_fps(x["url"])[0]))
-            best = verified_net[0]
-            stream_url = best["url"]
-            ref = best.get("referer") or page.url or page_url
-        elif dom_html_streams:
-            dedup_dom: Dict[str, Dict[str, Any]] = {}
-            for item in dom_html_streams:
-                u_k = item["url"]
-                prev = dedup_dom.get(u_k)
-                if prev is None or (item["height"], item["fps"]) > (prev["height"], prev["fps"]):
-                    dedup_dom[u_k] = item
-            ranked_dom = sorted(
-                dedup_dom.values(),
-                key=lambda item: _rank_media_candidate_key(item["height"], item["url"], eff_target, item["fps"])
+        def _net_sort_key(x: Dict[str, Any]):
+            h_v, fps_v = _infer_media_height_and_fps(x["url"])
+            return (
+                0 if _is_fresh(x["url"]) else 1,
+                x["prio"],
+                _rank_media_candidate_key(h_v, x["url"], eff_target, fps_v),
             )
-            best_dom = ranked_dom[0]
-            stream_url = best_dom["url"]
-            ref = best_dom.get("referer") or page.url or page_url
-        elif unverified_net:
-            unverified_net.sort(key=lambda x: x["prio"])
-            best = unverified_net[0]
-            stream_url = best["url"]
-            ref = best.get("referer") or page.url or page_url
-        else:
+
+        verified_net = sorted(
+            [s for s in found_streams if _is_verified_net(s)],
+            key=_net_sort_key
+        )
+        unverified_net = sorted(
+            [s for s in found_streams if not _is_verified_net(s)],
+            key=_net_sort_key
+        )
+
+        dedup_dom: Dict[str, Dict[str, Any]] = {}
+        for item in dom_html_streams:
+            u_k = item["url"]
+            prev = dedup_dom.get(u_k)
+            if prev is None or (item["height"], item["fps"]) > (prev["height"], prev["fps"]):
+                dedup_dom[u_k] = item
+        ranked_dom = sorted(
+            dedup_dom.values(),
+            key=lambda item: (
+                0 if _is_fresh(item["url"]) else 1,
+                _rank_media_candidate_key(item["height"], item["url"], eff_target, item["fps"]),
+            )
+        )
+
+        # Build up to 3 ranked deduplicated {url, referer} entries (deprioritizing exclude_url)
+        default_ref = page.url or page_url
+        ordered_raw: List[Dict[str, str]] = []
+        for s in verified_net:
+            if _is_fresh(s["url"]):
+                ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
+        for d in ranked_dom:
+            if _is_fresh(d["url"]):
+                ordered_raw.append({"url": d["url"], "referer": d.get("referer") or default_ref})
+        for s in unverified_net:
+            if _is_fresh(s["url"]):
+                ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
+        # Excluded URLs only as last-resort fallback if nothing else exists
+        for s in verified_net:
+            if not _is_fresh(s["url"]):
+                ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
+        for d in ranked_dom:
+            if not _is_fresh(d["url"]):
+                ordered_raw.append({"url": d["url"], "referer": d.get("referer") or default_ref})
+        for s in unverified_net:
+            if not _is_fresh(s["url"]):
+                ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
+
+        top_candidates: List[Dict[str, str]] = []
+        seen_cand_urls = set()
+        for entry in ordered_raw:
+            u_c = entry["url"]
+            if u_c and u_c not in seen_cand_urls:
+                seen_cand_urls.add(u_c)
+                top_candidates.append(entry)
+                if len(top_candidates) >= 3:
+                    break
+
+        if not top_candidates:
             return None
+
+        stream_url = top_candidates[0]["url"]
+        ref = top_candidates[0]["referer"] or default_ref
 
         captured_cookies = ""
         try:
@@ -1728,7 +1985,9 @@ def resolve_with_playwright(
             "referer": ref,
             "origin": orig,
             "user_agent": ua,
-            "cookies": captured_cookies
+            "cookies": captured_cookies,
+            "candidates": top_candidates,
+            "urls": [c["url"] for c in top_candidates]
         }
 
     except Exception:
@@ -2506,6 +2765,9 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
     plugin = job.get("plugin", "direct")
     auto_extract = job.get("auto_extract", 0) == 1
     target_height = job.get("target_height") or 1080
+    raw_url_height, _ = _infer_media_height_and_fps(raw_url)
+    effective_target_height = max(int(target_height or 1080), raw_url_height)
+    cookie_hosts = {extract_root_host(u) for u in (raw_url, page_url, referer) if u}
     expected_size_bytes = int(job.get("expected_size_bytes") or 0)
     expected_duration_sec = int(job.get("expected_duration_sec") or 0)
 
@@ -2683,13 +2945,13 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                             completeness_err = c_err_imp
                 else:
                     extractor_targets: List[str] = []
-                    for eu in embed_urls:
-                        if eu and eu != raw_url and eu != page_url and eu not in extractor_targets:
-                            extractor_targets.append(eu)
-                            if len(extractor_targets) >= 2:
-                                break
-                    if page_url and page_url != raw_url and page_url not in extractor_targets:
+                    if page_url and page_url != raw_url:
                         extractor_targets.append(page_url)
+                    for eu in embed_urls:
+                        if eu and eu != raw_url and eu not in extractor_targets:
+                            extractor_targets.append(eu)
+                            if len(extractor_targets) >= 3:
+                                break
                     extractor_targets = extractor_targets[:3]
 
                     for ext_target in extractor_targets:
@@ -2700,7 +2962,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         })
                         ok_fb, err_fb, c_err_fb = _run_ytdlp_with_speed_ladder(
                             ext_target, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                            target_height=target_height, user_agent=None, referer=ext_target, cookies=cookies,
+                            target_height=effective_target_height, user_agent=None, referer=ext_target, cookies=cookies,
                             impersonate="chrome", timeout_sec=900.0,
                             initial_phase_detail="Downloading via page extractor...",
                             expected_size_bytes=expected_size_bytes,
@@ -2716,6 +2978,43 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         if c_err_fb and not completeness_err:
                             completeness_err = c_err_fb
 
+                        # Fast direct-HTTP escaped-source resolver before launching headless Chromium
+                        target_cookies = cookies if (cookies and extract_root_host(ext_target) in cookie_hosts) else None
+                        http_res = resolve_media_from_page_http(
+                            ext_target,
+                            referer=ext_target,
+                            cookies=target_cookies,
+                            user_agent=user_agent,
+                            target_height=effective_target_height,
+                            exclude_url=raw_url,
+                        )
+                        if http_res and http_res.get("urls"):
+                            for cand_u in http_res["urls"][:2]:
+                                _clear_job_dir(job_dir)
+                                ok_h, err_h, c_err_h = _run_ytdlp_with_speed_ladder(
+                                    cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                                    target_height=effective_target_height,
+                                    user_agent=None,
+                                    referer=http_res["referer"],
+                                    cookies=(http_res.get("cookies") or target_cookies),
+                                    impersonate="chrome",
+                                    timeout_sec=900.0,
+                                    initial_phase_detail="Downloading resolved stream...",
+                                    expected_size_bytes=expected_size_bytes,
+                                    expected_duration_sec=expected_duration_sec,
+                                    enforce_expected_size=False,
+                                    root_host=root_host
+                                )
+                                if ok_h:
+                                    success = True
+                                    break
+                                if err_h:
+                                    fallback_stderr += f"\n{err_h}"
+                                if c_err_h and not completeness_err:
+                                    completeness_err = c_err_h
+                        if success:
+                            break
+
             # Playwright fallback if still not succeeded
             if not success:
                 _clear_job_dir(job_dir)
@@ -2728,12 +3027,10 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     pw_nav_target = raw_url
                 else:
                     raw_pw_cands: List[str] = []
-                    if embed_urls:
-                        raw_pw_cands.append(embed_urls[0])
                     if page_url:
                         raw_pw_cands.append(page_url)
-                    if len(embed_urls) > 1:
-                        raw_pw_cands.extend(embed_urls[1:2])
+                    if embed_urls:
+                        raw_pw_cands.extend(embed_urls[:2])
                     if referer:
                         raw_pw_cands.append(referer)
                     if raw_url:
@@ -2747,25 +3044,39 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
 
                 pw_stream = resolve_with_playwright(
                     candidates, pw_nav_target, cookies or "", user_agent or "",
-                    target_height=target_height
+                    target_height=effective_target_height,
+                    referer=referer or "",
+                    exclude_url=raw_url
                 )
                 if pw_stream and pw_stream.get("url"):
-                    stream_url = pw_stream["url"]
                     pw_ref = pw_stream.get("referer") or referer
                     pw_cook = pw_stream.get("cookies") or cookies
                     pw_ua = pw_stream.get("user_agent") or user_agent
-                    ok_pw, err_pw, c_err_pw = _run_ytdlp_with_speed_ladder(
-                        stream_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                        target_height=target_height, user_agent=pw_ua, referer=pw_ref, cookies=pw_cook,
-                        timeout_sec=900.0, initial_phase_detail="Downloading resolved stream...",
-                        expected_size_bytes=expected_size_bytes,
-                        expected_duration_sec=expected_duration_sec,
-                        enforce_expected_size=False,
-                        root_host=root_host
-                    )
-                    if ok_pw:
-                        success = True
-                    else:
+                    pw_entries = (
+                        pw_stream.get("candidates")
+                        or [{"url": pw_stream["url"], "referer": pw_ref}]
+                    )[:2]
+                    for entry in pw_entries:
+                        cand_url = entry.get("url")
+                        if not cand_url:
+                            continue
+                        _clear_job_dir(job_dir)
+                        ok_pw, err_pw, c_err_pw = _run_ytdlp_with_speed_ladder(
+                            cand_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=effective_target_height,
+                            user_agent=pw_ua,
+                            referer=(entry.get("referer") or pw_ref),
+                            cookies=pw_cook,
+                            timeout_sec=900.0,
+                            initial_phase_detail="Downloading resolved stream...",
+                            expected_size_bytes=expected_size_bytes,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_pw:
+                            success = True
+                            break
                         if err_pw:
                             fallback_stderr += f"\n{err_pw}"
                         if c_err_pw and not completeness_err:
