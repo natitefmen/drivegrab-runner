@@ -566,6 +566,7 @@ def parse_dg_progress_line(line: str) -> Optional[Dict[str, Any]]:
                 "dl_pct": min(100.0, max(0.0, dl_pct)),
                 "downloaded_bytes": dl_bytes,
                 "total_bytes": tot_bytes,
+                "exact_total_bytes": int(tot_b_str) if tot_b_str.isdigit() else 0,
                 "speed_text": speed_text
             }
 
@@ -595,6 +596,7 @@ def parse_dg_progress_line(line: str) -> Optional[Dict[str, Any]]:
             "dl_pct": min(100.0, max(0.0, dl_pct)),
             "downloaded_bytes": dl_bytes,
             "total_bytes": tot_bytes,
+            "exact_total_bytes": tot_bytes,
             "speed_text": speed_text
         }
 
@@ -616,6 +618,7 @@ def parse_dg_progress_line(line: str) -> Optional[Dict[str, Any]]:
                 "dl_pct": min(100.0, max(0.0, dl_pct)),
                 "downloaded_bytes": 0,
                 "total_bytes": 0,
+                "exact_total_bytes": 0,
                 "speed_text": speed_text
             }
         except Exception:
@@ -662,7 +665,7 @@ def build_ytdlp_cmd(
         "--socket-timeout", "25",
         "--force-ipv4",
         "--abort-on-unavailable-fragments",
-        "--concurrent-fragments", "24",
+        "--concurrent-fragments", "32",
         "--fragment-retries", "15",
         "--retries", "15",
         "--newline",
@@ -676,19 +679,24 @@ def build_ytdlp_cmd(
     url_low = target_url.lower()
     is_manifest = parsed_path.endswith((".m3u8", ".m3u", ".mpd"))
     is_php_endpoint = parsed_path.endswith((".php", ".php5", ".phtml", ".ashx"))
-    is_tokenized_php = (
+    is_single_use_php = (
         is_php_endpoint
+        or "remote_control.php" in url_low
         or "acctoken=" in url_low
-        or "download=true" in url_low
-        or "/get_file/" in parsed_path
     )
 
-    if use_aria2 and aria2_conns > 1 and not is_manifest and not is_tokenized_php and shutil.which("aria2c"):
+    if use_aria2 and aria2_conns > 1 and not is_manifest and not is_single_use_php and shutil.which("aria2c"):
         conns = str(max(2, min(16, int(aria2_conns))))
+        max_tries, retry_wait = ("3", "1") if int(aria2_conns) >= 8 else ("5", "2")
         cmd.extend([
             "--downloader", "http:aria2c",
             "--downloader", "https:aria2c",
-            "--downloader-args", f"aria2c:-x {conns} -s {conns} -k 1M --disable-ipv6=true --file-allocation=none --connect-timeout=20 --timeout=30 --max-tries=5 --retry-wait=2 --show-console-readout=true --summary-interval=1"
+            "--downloader-args", (
+                f"aria2c:-x {conns} -s {conns} -k 1M --disk-cache=64M "
+                f"--disable-ipv6=true --file-allocation=none --connect-timeout=20 --timeout=30 "
+                f"--max-tries={max_tries} --retry-wait={retry_wait} "
+                f"--show-console-readout=true --summary-interval=1"
+            )
         ])
 
     if impersonate:
@@ -715,7 +723,8 @@ def run_process_with_heartbeat(
     timeout_sec: float = 2100.0,
     heartbeat_interval: float = 1.5,
     stall_timeout_sec: Optional[float] = 120.0,
-    watch_dir: Optional[str] = None
+    watch_dir: Optional[str] = None,
+    stats_out: Optional[Dict[str, Any]] = None
 ) -> Tuple[int, str]:
     global _CURRENT_SUBPROC
 
@@ -741,6 +750,7 @@ def run_process_with_heartbeat(
     last_activity = time.monotonic()
     last_reported_dl_bytes = 0
     last_reported_dl_pct = 0.0
+    max_exact_total_bytes = 0
 
     def get_watch_dir_bytes(wdir: Optional[str]) -> int:
         if not wdir or not os.path.isdir(wdir):
@@ -760,7 +770,7 @@ def run_process_with_heartbeat(
     last_disk_bytes = get_watch_dir_bytes(watch_dir)
 
     def reader():
-        nonlocal last_activity, last_reported_dl_bytes, last_reported_dl_pct
+        nonlocal last_activity, last_reported_dl_bytes, last_reported_dl_pct, max_exact_total_bytes
         try:
             if proc.stdout:
                 for line in proc.stdout:
@@ -772,6 +782,9 @@ def run_process_with_heartbeat(
                     if prog:
                         with prog_lock:
                             latest_prog.update(prog)
+                            ex_tot = int(prog.get("exact_total_bytes", 0) or 0)
+                            if ex_tot > max_exact_total_bytes:
+                                max_exact_total_bytes = ex_tot
                             dl_b = prog.get("downloaded_bytes", 0)
                             dl_p = prog.get("dl_pct", 0.0)
                             if dl_b > last_reported_dl_bytes or dl_p > last_reported_dl_pct:
@@ -806,6 +819,8 @@ def run_process_with_heartbeat(
                 proc.kill()
                 _CURRENT_SUBPROC = None
                 t.join(timeout=2.0)
+                if stats_out is not None:
+                    stats_out["max_exact_total_bytes"] = max_exact_total_bytes
                 stderr_text = "\n".join(tail_lines)
                 return 124, stderr_text + "\nProcess stalled with no progress"
 
@@ -851,8 +866,442 @@ def run_process_with_heartbeat(
         _CURRENT_SUBPROC = None
 
     t.join(timeout=2.0)
+    if stats_out is not None:
+        stats_out["max_exact_total_bytes"] = max_exact_total_bytes
     stderr_text = "\n".join(tail_lines)
     return proc.returncode, stderr_text
+
+
+def _is_non_downloader_ytdlp_error(stderr_text: str) -> bool:
+    if not stderr_text:
+        return False
+    markers = (
+        "Unsupported URL:",
+        "unusual and will be skipped for safety reasons",
+        "No video formats found",
+        "Video unavailable",
+        "Requested format is not available",
+    )
+    return any(m in stderr_text for m in markers)
+
+
+def _should_retry_unsafe_ext(stderr_text: str) -> bool:
+    if not stderr_text or "unusual and will be skipped for safety reasons" not in stderr_text:
+        return False
+    m = re.search(r"extracted extension \((['\"])(.*?)\1\)", stderr_text)
+    if not m:
+        return False
+    ext = m.group(2)
+    return bool(re.fullmatch(r"[A-Za-z0-9]{1,12}", ext))
+
+
+def probe_video_duration_sec(file_path: str) -> float:
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(file_path)
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        if proc.returncode != 0:
+            return 0.0
+        raw = proc.stdout.decode("utf-8", errors="replace").strip()
+        if not raw or raw.upper() == "N/A":
+            return 0.0
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def validate_transfer_completeness(
+    file_path: pathlib.Path,
+    expected_size_bytes: int,
+    expected_duration_sec: int,
+    reported_exact_total_bytes: int,
+    enforce_expected_size: bool
+) -> Tuple[bool, str]:
+    try:
+        actual_size = file_path.stat().st_size
+    except OSError:
+        return False, "Downloaded file missing"
+
+    is_video = file_path.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".avi", ".flv")
+
+    # Check 1: Exact transfer total mismatch
+    if reported_exact_total_bytes >= 5 * 1024 * 1024 and actual_size < int(reported_exact_total_bytes * 0.95):
+        return False, f"Downloaded file truncated ({format_size(actual_size)} of {format_size(reported_exact_total_bytes)})"
+
+    # Check 2: Expected direct file size mismatch
+    if enforce_expected_size and expected_size_bytes >= 5 * 1024 * 1024 and actual_size < int(expected_size_bytes * 0.85):
+        return False, f"Downloaded file truncated ({format_size(actual_size)} vs expected {format_size(expected_size_bytes)})"
+
+    # Check 3: Expected duration mismatch
+    if is_video and expected_duration_sec >= 60:
+        actual_dur = probe_video_duration_sec(str(file_path))
+        if actual_dur > 0.0 and actual_dur < (expected_duration_sec * 0.70):
+            return False, f"Downloaded video shorter than expected ({int(actual_dur)}s vs expected {expected_duration_sec}s)"
+
+    return True, ""
+
+
+def _select_complete_candidate(
+    job_dir: str,
+    plugin: str,
+    expected_is_direct_doc: bool,
+    expected_size_bytes: int,
+    expected_duration_sec: int,
+    reported_exact_total_bytes: int,
+    enforce_expected_size: bool
+) -> Tuple[Optional[pathlib.Path], str]:
+    candidates = valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)
+    if not candidates:
+        return None, ""
+    largest = max(candidates, key=lambda f: f.stat().st_size)
+    ok, reason = validate_transfer_completeness(
+        largest,
+        expected_size_bytes=expected_size_bytes,
+        expected_duration_sec=expected_duration_sec,
+        reported_exact_total_bytes=reported_exact_total_bytes,
+        enforce_expected_size=enforce_expected_size,
+    )
+    if ok:
+        return largest, ""
+    return None, reason
+
+
+def _run_ytdlp_with_speed_ladder(
+    target_url: str,
+    job_dir: str,
+    out_tmpl: str,
+    job_id: str,
+    plugin: str,
+    expected_is_direct_doc: bool,
+    target_height: int = 1080,
+    user_agent: Optional[str] = None,
+    referer: Optional[str] = None,
+    cookies: Optional[str] = None,
+    impersonate: Optional[str] = None,
+    timeout_sec: float = 2100.0,
+    initial_phase_detail: str = "Downloading via yt-dlp...",
+    expected_size_bytes: int = 0,
+    expected_duration_sec: int = 0,
+    enforce_expected_size: bool = False,
+    root_host: str = "",
+) -> Tuple[bool, str, str]:
+    completeness_err = ""
+
+    def _verify_or_retry_single(cmd_used: List[str], err_text: str, dl_stats_dict: Dict[str, Any]) -> Tuple[bool, str, str]:
+        nonlocal completeness_err
+        cand, reason = _select_complete_candidate(
+            job_dir, plugin, expected_is_direct_doc,
+            expected_size_bytes=expected_size_bytes,
+            expected_duration_sec=expected_duration_sec,
+            reported_exact_total_bytes=dl_stats_dict.get("max_exact_total_bytes", 0),
+            enforce_expected_size=enforce_expected_size,
+        )
+        if cand is not None:
+            return True, err_text, ""
+        if reason:
+            completeness_err = reason
+        _clear_job_dir(job_dir)
+        if "--downloader" in cmd_used:
+            log_state(job_id, "retry_single_connection")
+            call_api(f"/internal/update/{job_id}", {
+                "phase_detail": "Retrying with standard connection..."
+            })
+            cmd_retry = build_ytdlp_cmd(
+                target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
+                use_aria2=False, impersonate=impersonate
+            )
+            dl_stats_retry: Dict[str, Any] = {}
+            ret_r, stderr_r = run_process_with_heartbeat(
+                cmd_retry, job_id, "Downloading via yt-dlp (standard connection)...",
+                timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats_retry
+            )
+            if root_host and ("429" in stderr_r or "Too Many Requests" in stderr_r):
+                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            if ret_r == 0:
+                cand_r, reason_r = _select_complete_candidate(
+                    job_dir, plugin, expected_is_direct_doc,
+                    expected_size_bytes=expected_size_bytes,
+                    expected_duration_sec=expected_duration_sec,
+                    reported_exact_total_bytes=dl_stats_retry.get("max_exact_total_bytes", 0),
+                    enforce_expected_size=enforce_expected_size,
+                )
+                if cand_r is not None:
+                    return True, stderr_r, ""
+                if reason_r:
+                    completeness_err = reason_r
+                _clear_job_dir(job_dir)
+            elif stderr_r:
+                err_text = stderr_r
+        return False, err_text, completeness_err
+
+    # Tier 1: 16 connections
+    cmd = build_ytdlp_cmd(
+        target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
+        use_aria2=True, impersonate=impersonate, aria2_conns=16
+    )
+    used_downloader = "--downloader" in cmd
+    dl_stats: Dict[str, Any] = {}
+    ret, stderr = run_process_with_heartbeat(
+        cmd, job_id, initial_phase_detail,
+        timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
+    )
+    if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+        report_host_cooldown(root_host, 60, "Rate limited (429)")
+    if ret == 0:
+        return _verify_or_retry_single(cmd, stderr, dl_stats)
+
+    # Tier 2: Step down 8 -> 4 -> 1 only when aria2c ran and yt-dlp did not fail before download
+    if ret != 0 and used_downloader and not _is_non_downloader_ytdlp_error(stderr):
+        step_tiers = (
+            (8, True, "retry_8_connections", "Retrying with 8 connections...", "Downloading via yt-dlp (8 connections)..."),
+            (4, True, "retry_4_connections", "Retrying with 4 connections...", "Downloading via yt-dlp (4 connections)..."),
+            (1, False, "retry_single_connection", "Retrying with standard connection...", "Downloading via yt-dlp (standard connection)..."),
+        )
+        for conns, use_a2, state_tag, detail_msg, proc_msg in step_tiers:
+            if ret == 0 or _is_non_downloader_ytdlp_error(stderr):
+                break
+            _clear_job_dir(job_dir)
+            log_state(job_id, state_tag)
+            call_api(f"/internal/update/{job_id}", {
+                "phase_detail": detail_msg
+            })
+            cmd = build_ytdlp_cmd(
+                target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
+                use_aria2=use_a2, impersonate=impersonate, aria2_conns=conns
+            )
+            dl_stats = {}
+            ret, stderr = run_process_with_heartbeat(
+                cmd, job_id, proc_msg,
+                timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
+            )
+            if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            if ret == 0:
+                return _verify_or_retry_single(cmd, stderr, dl_stats)
+
+    # Tier 3: Retry once with allow-unsafe-ext only for clean alphanumeric unusual extensions
+    if ret != 0 and _should_retry_unsafe_ext(stderr) and "--compat-options" not in cmd:
+        _clear_job_dir(job_dir)
+        log_state(job_id, "retry_allow_unsafe_ext")
+        cmd = build_ytdlp_cmd(
+            target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
+            use_aria2=False, impersonate=impersonate, allow_unsafe_ext=True
+        )
+        dl_stats = {}
+        ret, stderr = run_process_with_heartbeat(
+            cmd, job_id, "Retrying unusual extension stream...",
+            timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
+        )
+        if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+            report_host_cooldown(root_host, 60, "Rate limited (429)")
+        if ret == 0:
+            return _verify_or_retry_single(cmd, stderr, dl_stats)
+
+    return False, stderr, completeness_err
+
+
+def _infer_media_height_and_fps(text: str) -> Tuple[int, int]:
+    if not text:
+        return 0, 0
+    low = text.lower()
+    fps = 60 if re.search(r'(?:p60|60fps|60p)(?![a-z0-9])', low) else 0
+    if re.search(r'(?<![a-z0-9])4k(?![a-z0-9])', low):
+        return 2160, fps
+    m_p = re.search(r'(?<![a-z0-9])(2160|1440|1080|720|540|480|360|240)p(?:\d{2})?(?![a-z0-9])', low)
+    if m_p:
+        return int(m_p.group(1)), fps
+    m_wh = re.search(r'(?<![a-z0-9])(\d{3,4})x(\d{3,4})(?![a-z0-9])', low)
+    if m_wh:
+        w, h = int(m_wh.group(1)), int(m_wh.group(2))
+        short_side, long_side = min(w, h), max(w, h)
+        if 240 <= long_side <= 7680 and 144 <= short_side <= 2160:
+            return short_side, fps
+    m_seg = re.search(r'(?<![a-z0-9])(2160|1440|1080|720|540|480|360|240)(?![a-z0-9])', low)
+    if m_seg:
+        return int(m_seg.group(1)), fps
+    return 0, fps
+
+
+def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int = 0) -> Tuple[int, int, int, int]:
+    u_low = url.lower()
+    if ".m3u8" in u_low:
+        fmt_score = 3 if "master" in u_low else 2
+    elif ".mp4" in u_low:
+        fmt_score = 2
+    elif ".mpd" in u_low or ".webm" in u_low or ".mkv" in u_low:
+        fmt_score = 1
+    else:
+        fmt_score = 0
+    if 0 < height <= eff_target:
+        return (0, -height, -fmt_score, -fps)
+    if height > eff_target:
+        return (1, height, -fmt_score, -fps)
+    return (2, -fmt_score, -fps, 0)
+
+
+def extract_media_urls_from_html(
+    html: str,
+    base_url: str,
+    target_height: int = 1080
+) -> List[Tuple[int, str]]:
+    if not html:
+        return []
+    eff_target = target_height if (target_height and target_height > 0) else 1080
+    clean_html = re.sub(r'\\+(["\'/])', r'\1', html).replace("&amp;", "&")
+
+    ad_hosts = (
+        "doubleclick", "googlesyndication", "exoclick", "juicyads",
+        "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
+        "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
+    )
+    junk_tokens = (
+        "preview", "thumb", "sprite", "poster", "storyboard",
+        "teaser", "trailer", "avatar", "banner", ".vtt", ".jpg", ".jpeg", ".png", ".webp", ".gif"
+    )
+
+    raw_items: List[Tuple[str, str]] = []
+
+    # 1. <source ... src="..." ...>
+    for m in re.finditer(r'<source\b([^>]+)>', clean_html, re.IGNORECASE):
+        attrs = m.group(1)
+        m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if not m_src:
+            continue
+        hint_parts: List[str] = []
+        for attr_name in ("label", "res", "title", "size", "data-res", "data-quality"):
+            m_attr = re.search(rf'\b{attr_name}\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            if m_attr:
+                hint_parts.append(m_attr.group(1))
+        raw_items.append((m_src.group(1), " ".join(hint_parts)))
+
+    # 2. <video ... src="...">
+    for m in re.finditer(r'<video\b([^>]+)>', clean_html, re.IGNORECASE):
+        attrs = m.group(1)
+        m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+        if not m_src:
+            continue
+        hint_parts = []
+        for attr_name in ("label", "res", "title", "size", "data-res"):
+            m_attr = re.search(rf'\b{attr_name}\s*=\s*["\']([^"\']+)["\']', attrs, re.IGNORECASE)
+            if m_attr:
+                hint_parts.append(m_attr.group(1))
+        raw_items.append((m_src.group(1), " ".join(hint_parts)))
+
+    # 3. Quoted direct media URLs inside inline player scripts
+    for m in re.finditer(
+        r'''["']((?:https?:)?//[^"'<>\s]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov)(?:[?/#][^"'<>\s]*)?)["']''',
+        clean_html,
+        re.IGNORECASE,
+    ):
+        raw_items.append((m.group(1), ""))
+
+    best_by_url: Dict[str, Tuple[int, int]] = {}
+    for raw_u, hint in raw_items:
+        u_trimmed = raw_u.strip().rstrip("\\\"'")
+        if not u_trimmed or u_trimmed.startswith(("data:", "blob:", "javascript:")):
+            continue
+        abs_u = urllib.parse.urljoin(base_url or "", u_trimmed).strip().rstrip("\\\"'")
+        if not abs_u.startswith(("http://", "https://")):
+            continue
+        try:
+            p = urllib.parse.urlparse(abs_u)
+        except Exception:
+            continue
+        host_low = (p.hostname or "").lower()
+        if not host_low or any(ad in host_low for ad in ad_hosts):
+            continue
+        pq_low = f"{p.path or ''}?{p.query or ''}".lower()
+        if any(jt in pq_low for jt in junk_tokens):
+            continue
+        if not is_ssrf_safe_url(abs_u):
+            continue
+
+        h_hint, fps_hint = _infer_media_height_and_fps(hint)
+        h_url, fps_url = _infer_media_height_and_fps(abs_u)
+        height = h_hint if h_hint > 0 else h_url
+        fps = max(fps_hint, fps_url)
+
+        prev = best_by_url.get(abs_u)
+        if prev is None or (height, fps) > prev:
+            best_by_url[abs_u] = (height, fps)
+
+    ranked = sorted(
+        [(h, fps, u) for u, (h, fps) in best_by_url.items()],
+        key=lambda item: _rank_media_candidate_key(item[0], item[2], eff_target, item[1])
+    )
+    return [(h, u) for h, _fps, u in ranked]
+
+
+def format_concise_error(
+    completeness_err: str,
+    primary_stderr: str,
+    fallback_stderr: str,
+    rejection_reasons: List[str]
+) -> str:
+    if completeness_err:
+        return sanitize_text(completeness_err)[:380]
+    if rejection_reasons:
+        return sanitize_text(f"Rejected invalid download: {'; '.join(rejection_reasons[:2])}")[:380]
+
+    def _extract_error_lines(text: str) -> List[str]:
+        if not text:
+            return []
+        out: List[str] = []
+        for raw_line in text.splitlines():
+            ln = raw_line.strip()
+            if not ln:
+                continue
+            low = ln.lower()
+            if "please consider loading cookies from a file or browser instead" in low:
+                continue
+            if "passing cookies as a header is a potential security risk" in low:
+                continue
+            if (
+                "error:" in low
+                or "http error" in low
+                or "stalled" in low
+                or "timed out" in low
+                or "truncated" in low
+            ):
+                if ln not in out:
+                    out.append(ln)
+        return out
+
+    lines = _extract_error_lines(primary_stderr)
+    for ln in _extract_error_lines(fallback_stderr):
+        if ln not in lines:
+            lines.append(ln)
+
+    if not lines:
+        combined = (primary_stderr or fallback_stderr or "").strip()
+        if not combined:
+            return "Download failed"
+        cand_lines = [
+            ln.strip() for ln in combined.splitlines()
+            if ln.strip()
+            and "please consider loading cookies from a file or browser instead" not in ln.lower()
+            and "passing cookies as a header is a potential security risk" not in ln.lower()
+        ]
+        lines = cand_lines[-3:] if cand_lines else ["Download failed"]
+
+    joined = sanitize_text(" | ".join(lines))
+    if len(joined) <= 380:
+        return joined
+    trimmed = joined[:380]
+    cut = max(trimmed.rfind(" | "), trimmed.rfind(" "))
+    if cut >= 120:
+        trimmed = trimmed[:cut].rstrip(" |,.;:-")
+    return trimmed
 
 
 def extract_archive_zipslip_safe(
@@ -926,12 +1375,15 @@ def resolve_with_playwright(
     candidate_urls: List[str],
     page_url: str,
     cookies: str = "",
-    user_agent: str = ""
+    user_agent: str = "",
+    target_height: int = 1080
 ) -> Optional[Dict[str, str]]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         return None
+
+    eff_target = target_height if (target_height and target_height > 0) else 1080
 
     valid_urls: List[str] = []
     seen = set()
@@ -1032,8 +1484,14 @@ def resolve_with_playwright(
         context.route("**/*", handle_route)
 
         found_streams: List[Dict[str, Any]] = []
+        dom_html_streams: List[Dict[str, Any]] = []
 
-        def check_stream(u_target: str, status: Optional[int], headers: Optional[Dict[str, str]]):
+        def check_stream(
+            u_target: str,
+            status: Optional[int],
+            headers: Optional[Dict[str, str]],
+            frame_referer: str = ""
+        ):
             if not u_target:
                 return
             t_low = u_target.lower()
@@ -1067,18 +1525,29 @@ def resolve_with_playwright(
                     "url": u_target,
                     "prio": prio,
                     "status": status,
-                    "headers": headers or {}
+                    "headers": headers or {},
+                    "referer": frame_referer or (headers.get("referer") if headers else "") or ""
                 })
 
         def on_response(resp):
             try:
-                check_stream(resp.url, resp.status, resp.headers)
+                f_ref = ""
+                try:
+                    f_ref = resp.request.headers.get("referer") or (resp.frame.url if resp.frame else "")
+                except Exception:
+                    pass
+                check_stream(resp.url, resp.status, resp.headers, frame_referer=f_ref)
             except Exception:
                 pass
 
         def on_request(req):
             try:
-                check_stream(req.url, None, req.headers)
+                f_ref = ""
+                try:
+                    f_ref = req.headers.get("referer") or (req.frame.url if req.frame else "")
+                except Exception:
+                    pass
+                check_stream(req.url, None, req.headers, frame_referer=f_ref)
             except Exception:
                 pass
 
@@ -1087,6 +1556,9 @@ def resolve_with_playwright(
 
         page = context.new_page()
         start_time = time.monotonic()
+
+        def _is_verified_net(s: Dict[str, Any]) -> bool:
+            return s.get("status") in (200, 206)
 
         for cand_url in valid_urls[:2]:
             if time.monotonic() - start_time >= 30.0:
@@ -1117,23 +1589,124 @@ def resolve_with_playwright(
                         break
                     time.sleep(0.5)
 
-            if not found_streams:
+            # Inspect ALL non-ad frames in page.frames
+            if not any(_is_verified_net(s) and s["prio"] <= 1 for s in found_streams):
                 try:
-                    src_val = page.locator('video source[src], video[src]').first.get_attribute('src')
-                    if src_val and src_val.startswith(("http://", "https://")) and is_ssrf_safe_url(src_val):
-                        check_stream(src_val, 200, {})
+                    frames_snapshot = list(page.frames)
                 except Exception:
-                    pass
+                    frames_snapshot = []
 
-            if found_streams:
+                for fr in frames_snapshot:
+                    if time.monotonic() - start_time >= 36.0:
+                        break
+                    try:
+                        f_url = (fr.url or "").strip()
+                    except Exception:
+                        continue
+                    if not f_url.startswith(("http://", "https://")):
+                        continue
+                    f_host = (urllib.parse.urlparse(f_url).hostname or "").lower()
+                    if any(ad in f_host for ad in ad_hosts):
+                        continue
+
+                    # 1. Live DOM video source[src], video[src]
+                    try:
+                        dom_entries = fr.evaluate(
+                            """() => {
+                                const out = [];
+                                document.querySelectorAll('video source[src], video[src]').forEach(el => {
+                                    const src = el.getAttribute('src') || el.currentSrc || '';
+                                    const hint = [
+                                        el.getAttribute('label') || '',
+                                        el.getAttribute('size') || '',
+                                        el.getAttribute('res') || '',
+                                        el.getAttribute('title') || ''
+                                    ].join(' ');
+                                    if (src) out.push({src, hint});
+                                });
+                                return out;
+                            }"""
+                        )
+                        for entry in (dom_entries or []):
+                            raw_s = (entry.get("src") or "").strip().rstrip("\\\"'")
+                            if not raw_s or raw_s.startswith(("data:", "blob:", "javascript:")):
+                                continue
+                            abs_s = urllib.parse.urljoin(f_url, raw_s).strip().rstrip("\\\"'")
+                            if not abs_s.startswith(("http://", "https://")):
+                                continue
+                            if not is_ssrf_safe_url(abs_s):
+                                continue
+                            h_hint, fps_hint = _infer_media_height_and_fps(entry.get("hint") or "")
+                            h_url, fps_url = _infer_media_height_and_fps(abs_s)
+                            dom_html_streams.append({
+                                "url": abs_s,
+                                "height": h_hint if h_hint > 0 else h_url,
+                                "fps": max(fps_hint, fps_url),
+                                "referer": f_url
+                            })
+                    except Exception:
+                        pass
+
+                    # 2. One short play-click inside frame if no network stream yet
+                    if not found_streams and time.monotonic() - start_time < 34.0:
+                        try:
+                            f_loc = fr.locator('video, [class*="play"], button[aria-label*="Play"]').first
+                            if f_loc.is_visible(timeout=800):
+                                f_loc.click(timeout=1500)
+                                time.sleep(1.5)
+                        except Exception:
+                            pass
+
+                    # 3. Extract unescaped HTML media URLs from frame.content() (capped to 512 KB)
+                    try:
+                        frame_html = (fr.content() or "")[:512 * 1024]
+                        extracted = extract_media_urls_from_html(frame_html, f_url, target_height=eff_target)
+                        for h_val, u_val in extracted:
+                            _, fps_val = _infer_media_height_and_fps(u_val)
+                            dom_html_streams.append({
+                                "url": u_val,
+                                "height": h_val,
+                                "fps": fps_val,
+                                "referer": f_url
+                            })
+                    except Exception:
+                        pass
+
+            if any(_is_verified_net(s) for s in found_streams) or dom_html_streams:
                 break
 
-        if not found_streams:
-            return None
+        verified_net = [s for s in found_streams if _is_verified_net(s)]
+        unverified_net = [s for s in found_streams if not _is_verified_net(s)]
 
-        found_streams.sort(key=lambda x: (x["prio"], -(1 if x["status"] in (200, 206) else 0)))
-        best = found_streams[0]
-        stream_url = best["url"]
+        stream_url = ""
+        ref = page.url or page_url
+
+        if verified_net:
+            verified_net.sort(key=lambda x: (x["prio"], -_infer_media_height_and_fps(x["url"])[0]))
+            best = verified_net[0]
+            stream_url = best["url"]
+            ref = best.get("referer") or page.url or page_url
+        elif dom_html_streams:
+            dedup_dom: Dict[str, Dict[str, Any]] = {}
+            for item in dom_html_streams:
+                u_k = item["url"]
+                prev = dedup_dom.get(u_k)
+                if prev is None or (item["height"], item["fps"]) > (prev["height"], prev["fps"]):
+                    dedup_dom[u_k] = item
+            ranked_dom = sorted(
+                dedup_dom.values(),
+                key=lambda item: _rank_media_candidate_key(item["height"], item["url"], eff_target, item["fps"])
+            )
+            best_dom = ranked_dom[0]
+            stream_url = best_dom["url"]
+            ref = best_dom.get("referer") or page.url or page_url
+        elif unverified_net:
+            unverified_net.sort(key=lambda x: x["prio"])
+            best = unverified_net[0]
+            stream_url = best["url"]
+            ref = best.get("referer") or page.url or page_url
+        else:
+            return None
 
         captured_cookies = ""
         try:
@@ -1142,11 +1715,11 @@ def resolve_with_playwright(
         except Exception:
             pass
 
-        ref = page.url or page_url
         orig = ""
         try:
             p_ref = urllib.parse.urlparse(ref)
-            orig = f"{p_ref.scheme}://{p_ref.netloc}"
+            if p_ref.scheme and p_ref.netloc:
+                orig = f"{p_ref.scheme}://{p_ref.netloc}"
         except Exception:
             pass
 
@@ -1661,74 +2234,57 @@ def download_direct_with_aria2_or_curl(
 
     aria2_bin = shutil.which("aria2c")
     if aria2_bin:
-        # Step 1: 16 connections
-        cmd_16 = [
-            aria2_bin,
-            "-x", "16",
-            "-s", "16",
-            "-k", "1M",
-            "--disable-ipv6=true",
-            "--max-tries=5",
-            "--retry-wait=2",
-            "--allow-overwrite=true",
-            "--auto-file-renaming=false",
-            "--file-allocation=none",
-            "--connect-timeout=20",
-            "--timeout=30",
-            "--show-console-readout=true",
-            "--summary-interval=1",
-            "--dir", job_dir,
-            "--out", target_fn,
-            f"--user-agent={ua}"
-        ]
-        if referer:
-            cmd_16.append(f"--header=Referer: {referer}")
-        if cookies:
-            cmd_16.append(f"--header=Cookie: {cookies}")
-        cmd_16.append(url)
+        for conns in (16, 8, 4):
+            _clear_job_dir(job_dir)
+            max_tries, retry_wait = ("3", "1") if conns >= 8 else ("5", "2")
+            cmd_a2 = [
+                aria2_bin,
+                "-x", str(conns),
+                "-s", str(conns),
+                "-k", "1M",
+                "--disk-cache=64M",
+                "--disable-ipv6=true",
+                f"--max-tries={max_tries}",
+                f"--retry-wait={retry_wait}",
+                "--allow-overwrite=true",
+                "--auto-file-renaming=false",
+                "--file-allocation=none",
+                "--connect-timeout=20",
+                "--timeout=30",
+                "--show-console-readout=true",
+                "--summary-interval=1",
+                "--dir", job_dir,
+                "--out", target_fn,
+                f"--user-agent={ua}"
+            ]
+            if referer:
+                cmd_a2.append(f"--header=Referer: {referer}")
+            if cookies:
+                cmd_a2.append(f"--header=Cookie: {cookies}")
+            cmd_a2.append(url)
 
-        ret, stderr_text = run_process_with_heartbeat(
-            cmd_16, job_id, "Downloading directly via aria2c (16 conns)...",
-            timeout_sec=2100.0, watch_dir=job_dir
-        )
-        target_path = pathlib.Path(job_dir) / target_fn
-        if ret == 0 and target_path.is_file() and target_path.stat().st_size > 50 * 1024:
-            return True
-
-        # Step 2: Retry with 4 connections
-        _clear_job_dir(job_dir)
-        cmd_4 = [
-            aria2_bin,
-            "-x", "4",
-            "-s", "4",
-            "-k", "1M",
-            "--disable-ipv6=true",
-            "--max-tries=5",
-            "--retry-wait=2",
-            "--allow-overwrite=true",
-            "--auto-file-renaming=false",
-            "--file-allocation=none",
-            "--connect-timeout=20",
-            "--timeout=30",
-            "--show-console-readout=true",
-            "--summary-interval=1",
-            "--dir", job_dir,
-            "--out", target_fn,
-            f"--user-agent={ua}"
-        ]
-        if referer:
-            cmd_4.append(f"--header=Referer: {referer}")
-        if cookies:
-            cmd_4.append(f"--header=Cookie: {cookies}")
-        cmd_4.append(url)
-
-        ret4, stderr4 = run_process_with_heartbeat(
-            cmd_4, job_id, "Downloading directly via aria2c (4 conns)...",
-            timeout_sec=2100.0, watch_dir=job_dir
-        )
-        target_path = pathlib.Path(job_dir) / target_fn
-        if ret4 == 0 and target_path.is_file() and target_path.stat().st_size > 50 * 1024:
-            return True
+            dl_stats: Dict[str, Any] = {}
+            ret_a2, _ = run_process_with_heartbeat(
+                cmd_a2, job_id, f"Downloading directly via aria2c ({conns} conns)...",
+                timeout_sec=2100.0, watch_dir=job_dir, stats_out=dl_stats
+            )
+            if ret_a2 == 0:
+                cand_files = [
+                    f for f in pathlib.Path(job_dir).rglob("*")
+                    if f.is_file() and f.suffix.lower() != ".aria2" and f.stat().st_size > 50 * 1024
+                ]
+                if cand_files:
+                    largest = max(cand_files, key=lambda f: f.stat().st_size)
+                    ok_comp, _ = validate_transfer_completeness(
+                        largest,
+                        expected_size_bytes=0,
+                        expected_duration_sec=0,
+                        reported_exact_total_bytes=dl_stats.get("max_exact_total_bytes", 0),
+                        enforce_expected_size=False
+                    )
+                    if ok_comp:
+                        return True
+            _clear_job_dir(job_dir)
 
     # Step 3: Clear job_dir before urllib fallback
     _clear_job_dir(job_dir)
@@ -1785,6 +2341,10 @@ def download_direct_with_aria2_or_curl(
                         if time.monotonic() - last_active > 25:
                             raise TimeoutError("Stall watchdog triggered in streaming download")
                 if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
+                    actual_sz = target_path.stat().st_size
+                    if tot_len >= 5 * 1024 * 1024 and actual_sz < int(tot_len * 0.95):
+                        _clear_job_dir(job_dir)
+                        return False
                     return True
     except Exception:
         pass
@@ -1844,10 +2404,19 @@ def is_valid_upload_candidate(
 
 
 def _normalize_unusual_video_ext(job_dir: str) -> None:
-    """Probes unusual/empty-extension downloads via ffprobe and renames verified video files."""
+    """Probes unusual/empty/mangled-extension downloads via ffprobe and renames verified video files."""
     target_suffixes = {
         ".php", ".php5", ".phtml", ".ashx", ".cgi", ".aspx", ".asp", ".jsp",
         ".bin", ".unknown_video", ""
+    }
+    known_skip_suffixes = {
+        ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".avi", ".flv",
+        ".zip", ".rar", ".7z", ".pdf", ".txt", ".json", ".csv",
+        ".doc", ".docx", ".xls", ".xlsx", ".epub",
+        ".jpg", ".jpeg", ".png", ".webp", ".gif",
+        ".part", ".ytdl", ".aria2", ".tmp",
+        ".html", ".htm", ".xhtml", ".log", ".db", ".sqlite", ".sqlite3",
+        ".ini", ".cfg", ".yaml", ".yml"
     }
     skip_prefixes = (
         b"<!doc", b"<html", b"<head", b"<script", b"<?php", b"<?xml", b'{"error'
@@ -1859,7 +2428,8 @@ def _normalize_unusual_video_ext(job_dir: str) -> None:
     for p in list(job_path.rglob("*")):
         if not p.is_file():
             continue
-        if p.suffix.lower() not in target_suffixes:
+        suf = p.suffix.lower()
+        if suf in known_skip_suffixes and suf not in target_suffixes:
             continue
         try:
             if p.stat().st_size < 50 * 1024:
@@ -1936,6 +2506,22 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
     plugin = job.get("plugin", "direct")
     auto_extract = job.get("auto_extract", 0) == 1
     target_height = job.get("target_height") or 1080
+    expected_size_bytes = int(job.get("expected_size_bytes") or 0)
+    expected_duration_sec = int(job.get("expected_duration_sec") or 0)
+
+    raw_embeds = job.get("embed_urls")
+    embed_urls: List[str] = []
+    if isinstance(raw_embeds, str) and raw_embeds.strip():
+        try:
+            parsed_embeds = json.loads(raw_embeds)
+            if isinstance(parsed_embeds, list):
+                embed_urls = [u.strip() for u in parsed_embeds if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+        except Exception:
+            pass
+    elif isinstance(raw_embeds, list):
+        embed_urls = [u.strip() for u in raw_embeds if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+
+    raw_is_manifest = (urllib.parse.urlparse(raw_url).path or "").lower().endswith((".m3u8", ".m3u", ".mpd"))
 
     root_host = extract_root_host(raw_url)
     job_dir = f"/tmp/drivegrab/{job_id}"
@@ -1954,7 +2540,9 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         out_tmpl = f"{safe_stem}.%(ext)s" if safe_stem else "%(title)s.%(ext)s"
 
         success = False
-        stderr_text = ""
+        primary_stderr = ""
+        fallback_stderr = ""
+        completeness_err = ""
 
         expected_is_direct_doc = (plugin == "direct") and (
             urllib.parse.urlparse(raw_url).path.lower().endswith(
@@ -1991,11 +2579,11 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
             if not success:
                 cyberdrop_bin = shutil.which("cyberdrop-dl") or str(pathlib.Path(sys.executable).parent / "cyberdrop-dl")
                 cd_cmd = _build_cyberdrop_cmd(cyberdrop_bin, job_dir, cdl_appdata_dir, raw_url)
-                ret, stderr_text = run_process_with_heartbeat(
+                ret, primary_stderr = run_process_with_heartbeat(
                     cd_cmd, job_id, "Downloading via cyberdrop-dl...",
                     timeout_sec=900.0, watch_dir=job_dir
                 )
-                if "429" in stderr_text or "Too Many Requests" in stderr_text:
+                if "429" in primary_stderr or "Too Many Requests" in primary_stderr:
                     report_host_cooldown(root_host, 60, "Rate limited (429)")
                 if ret == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
                     success = True
@@ -2006,7 +2594,10 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                 call_api(f"/internal/update/{job_id}", {
                     "phase_detail": "Resolving stream via headless browser..."
                 })
-                pw_stream = resolve_with_playwright([raw_url], raw_url, cookies or "", user_agent or "")
+                pw_stream = resolve_with_playwright(
+                    [raw_url], raw_url, cookies or "", user_agent or "",
+                    target_height=target_height
+                )
                 if pw_stream and pw_stream.get("url"):
                     stream_url = pw_stream["url"]
                     pw_ref = pw_stream.get("referer") or raw_url
@@ -2018,18 +2609,22 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     )
                     if not success:
                         _clear_job_dir(job_dir)
-                        cmd_pw = build_ytdlp_cmd(
-                            stream_url, job_dir, out_tmpl, target_height, pw_ua, pw_ref, pw_cook,
-                            use_aria2=True, aria2_conns=16
+                        ok_pw, err_pw, c_err_pw = _run_ytdlp_with_speed_ladder(
+                            stream_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=target_height, user_agent=pw_ua, referer=pw_ref, cookies=pw_cook,
+                            timeout_sec=900.0, initial_phase_detail="Downloading resolved stream...",
+                            expected_size_bytes=expected_size_bytes,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
                         )
-                        ret_pw, stderr_pw = run_process_with_heartbeat(
-                            cmd_pw, job_id, "Downloading resolved stream...",
-                            timeout_sec=900.0, watch_dir=job_dir
-                        )
-                        if ret_pw == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
+                        if ok_pw:
                             success = True
                         else:
-                            stderr_text += f"\n{stderr_pw}"
+                            if err_pw:
+                                fallback_stderr += f"\n{err_pw}"
+                            if c_err_pw and not completeness_err:
+                                completeness_err = c_err_pw
 
             # Step 4: Strict Lane Separation - NEVER fall through to generic yt-dlp on cyberlocker item pages!
             if not success:
@@ -2038,77 +2633,28 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         elif plugin == "gallery-dl":
             gallery_dl_bin = shutil.which("gallery-dl") or str(pathlib.Path(sys.executable).parent / "gallery-dl")
             g_cmd = [gallery_dl_bin, "-d", job_dir, raw_url]
-            ret, stderr_text = run_process_with_heartbeat(
+            ret, primary_stderr = run_process_with_heartbeat(
                 g_cmd, job_id, "Downloading via gallery-dl...",
                 timeout_sec=900.0, watch_dir=job_dir
             )
-            if "429" in stderr_text or "Too Many Requests" in stderr_text:
+            if "429" in primary_stderr or "Too Many Requests" in primary_stderr:
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
                 success = True
 
         else:
-            # Generic yt-dlp lane (with stepped aria2 connection ladder: 16 -> 4 -> 1)
-            cmd = build_ytdlp_cmd(
-                raw_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-                use_aria2=True, aria2_conns=16
+            # Generic yt-dlp lane (adaptive 16 -> 8 -> 4 -> 1 speed ladder + completeness gate)
+            success, primary_stderr, c_err_primary = _run_ytdlp_with_speed_ladder(
+                raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                target_height=target_height, user_agent=user_agent, referer=referer, cookies=cookies,
+                timeout_sec=2100.0, initial_phase_detail="Downloading via yt-dlp...",
+                expected_size_bytes=expected_size_bytes,
+                expected_duration_sec=expected_duration_sec,
+                enforce_expected_size=(not raw_is_manifest),
+                root_host=root_host
             )
-            ret, stderr_text = run_process_with_heartbeat(
-                cmd, job_id, "Downloading via yt-dlp...",
-                timeout_sec=2100.0, watch_dir=job_dir
-            )
-
-            # Step 2: Retry with 4 connections if 16 connections failed
-            if ret != 0 and "--downloader" in cmd:
-                _clear_job_dir(job_dir)
-                log_state(job_id, "retry_4_connections")
-                call_api(f"/internal/update/{job_id}", {
-                    "phase_detail": "Retrying with 4 connections..."
-                })
-                cmd_4 = build_ytdlp_cmd(
-                    raw_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-                    use_aria2=True, aria2_conns=4
-                )
-                ret, stderr_text = run_process_with_heartbeat(
-                    cmd_4, job_id, "Downloading via yt-dlp (4 connections)...",
-                    timeout_sec=2100.0, watch_dir=job_dir
-                )
-
-            # Step 3: Retry with single connection if aria2 was used and failed
-            if ret != 0 and "--downloader" in cmd:
-                _clear_job_dir(job_dir)
-                log_state(job_id, "retry_single_connection")
-                call_api(f"/internal/update/{job_id}", {
-                    "phase_detail": "Retrying with standard connection..."
-                })
-                cmd_single = build_ytdlp_cmd(
-                    raw_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-                    use_aria2=False
-                )
-                ret, stderr_text = run_process_with_heartbeat(
-                    cmd_single, job_id, "Downloading via yt-dlp (standard connection)...",
-                    timeout_sec=2100.0, watch_dir=job_dir
-                )
-                cmd = cmd_single
-
-            # Step 4: Retry once with allow-unsafe-ext if yt-dlp skipped unusual extension
-            if ret != 0 and "unusual and will be skipped for safety reasons" in stderr_text and "--compat-options" not in cmd:
-                _clear_job_dir(job_dir)
-                log_state(job_id, "retry_allow_unsafe_ext")
-                cmd_unsafe = build_ytdlp_cmd(
-                    raw_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-                    use_aria2=False, allow_unsafe_ext=True
-                )
-                ret, stderr_text = run_process_with_heartbeat(
-                    cmd_unsafe, job_id, "Retrying unusual extension stream...",
-                    timeout_sec=2100.0, watch_dir=job_dir
-                )
-
-            if "429" in stderr_text or "Too Many Requests" in stderr_text:
-                report_host_cooldown(root_host, 60, "Rate limited (429)")
-
-            if ret == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
-                success = True
+            if c_err_primary:
+                completeness_err = c_err_primary
 
             # Fallback handling for crawled item vs sniffed CDN
             if not success:
@@ -2118,36 +2664,57 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     call_api(f"/internal/update/{job_id}", {
                         "phase_detail": "Resolving crawled item with browser impersonation..."
                     })
-                    cmd_impersonate = build_ytdlp_cmd(
-                        raw_url, job_dir, out_tmpl, target_height, None, referer, cookies,
-                        use_aria2=True, impersonate="chrome", aria2_conns=16
+                    ok_imp, err_imp, c_err_imp = _run_ytdlp_with_speed_ladder(
+                        raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                        target_height=target_height, user_agent=None, referer=referer, cookies=cookies,
+                        impersonate="chrome", timeout_sec=900.0,
+                        initial_phase_detail="Downloading item via browser impersonation...",
+                        expected_size_bytes=expected_size_bytes,
+                        expected_duration_sec=expected_duration_sec,
+                        enforce_expected_size=False,
+                        root_host=root_host
                     )
-                    ret_imp, stderr_imp = run_process_with_heartbeat(
-                        cmd_impersonate, job_id, "Downloading item via browser impersonation...",
-                        timeout_sec=900.0, watch_dir=job_dir
-                    )
-                    if ret_imp == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
+                    if ok_imp:
                         success = True
                     else:
-                        stderr_text += f"\n{stderr_imp}"
-                elif page_url and page_url != raw_url:
-                    _clear_job_dir(job_dir)
-                    log_state(job_id, "page_fallback")
-                    call_api(f"/internal/update/{job_id}", {
-                        "phase_detail": "CDN stalled — resolving via page extractor..."
-                    })
-                    cmd_fallback = build_ytdlp_cmd(
-                        page_url, job_dir, out_tmpl, target_height, None, page_url, cookies,
-                        use_aria2=True, impersonate="chrome", aria2_conns=16
-                    )
-                    ret_fb, stderr_fb = run_process_with_heartbeat(
-                        cmd_fallback, job_id, "Downloading via page extractor...",
-                        timeout_sec=900.0, watch_dir=job_dir
-                    )
-                    if ret_fb == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
-                        success = True
-                    else:
-                        stderr_text += f"\n{stderr_fb}"
+                        if err_imp:
+                            fallback_stderr += f"\n{err_imp}"
+                        if c_err_imp and not completeness_err:
+                            completeness_err = c_err_imp
+                else:
+                    extractor_targets: List[str] = []
+                    for eu in embed_urls:
+                        if eu and eu != raw_url and eu != page_url and eu not in extractor_targets:
+                            extractor_targets.append(eu)
+                            if len(extractor_targets) >= 2:
+                                break
+                    if page_url and page_url != raw_url and page_url not in extractor_targets:
+                        extractor_targets.append(page_url)
+                    extractor_targets = extractor_targets[:3]
+
+                    for ext_target in extractor_targets:
+                        _clear_job_dir(job_dir)
+                        log_state(job_id, "page_fallback")
+                        call_api(f"/internal/update/{job_id}", {
+                            "phase_detail": "CDN stalled — resolving via page extractor..."
+                        })
+                        ok_fb, err_fb, c_err_fb = _run_ytdlp_with_speed_ladder(
+                            ext_target, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=target_height, user_agent=None, referer=ext_target, cookies=cookies,
+                            impersonate="chrome", timeout_sec=900.0,
+                            initial_phase_detail="Downloading via page extractor...",
+                            expected_size_bytes=expected_size_bytes,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_fb:
+                            success = True
+                            break
+                        if err_fb:
+                            fallback_stderr += f"\n{err_fb}"
+                        if c_err_fb and not completeness_err:
+                            completeness_err = c_err_fb
 
             # Playwright fallback if still not succeeded
             if not success:
@@ -2160,27 +2727,49 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     candidates = [raw_url]
                     pw_nav_target = raw_url
                 else:
-                    candidates = [u for u in [page_url, referer, raw_url] if u]
-                    pw_nav_target = page_url or raw_url
+                    raw_pw_cands: List[str] = []
+                    if embed_urls:
+                        raw_pw_cands.append(embed_urls[0])
+                    if page_url:
+                        raw_pw_cands.append(page_url)
+                    if len(embed_urls) > 1:
+                        raw_pw_cands.extend(embed_urls[1:2])
+                    if referer:
+                        raw_pw_cands.append(referer)
+                    if raw_url:
+                        raw_pw_cands.append(raw_url)
+                    candidates = []
+                    for u in raw_pw_cands:
+                        if u and u not in candidates:
+                            candidates.append(u)
+                    candidates = candidates[:4]
+                    pw_nav_target = page_url or (embed_urls[0] if embed_urls else raw_url)
 
-                pw_stream = resolve_with_playwright(candidates, pw_nav_target, cookies or "", user_agent or "")
+                pw_stream = resolve_with_playwright(
+                    candidates, pw_nav_target, cookies or "", user_agent or "",
+                    target_height=target_height
+                )
                 if pw_stream and pw_stream.get("url"):
                     stream_url = pw_stream["url"]
                     pw_ref = pw_stream.get("referer") or referer
                     pw_cook = pw_stream.get("cookies") or cookies
                     pw_ua = pw_stream.get("user_agent") or user_agent
-                    cmd_pw = build_ytdlp_cmd(
-                        stream_url, job_dir, out_tmpl, target_height, pw_ua, pw_ref, pw_cook,
-                        use_aria2=True, aria2_conns=16
+                    ok_pw, err_pw, c_err_pw = _run_ytdlp_with_speed_ladder(
+                        stream_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                        target_height=target_height, user_agent=pw_ua, referer=pw_ref, cookies=pw_cook,
+                        timeout_sec=900.0, initial_phase_detail="Downloading resolved stream...",
+                        expected_size_bytes=expected_size_bytes,
+                        expected_duration_sec=expected_duration_sec,
+                        enforce_expected_size=False,
+                        root_host=root_host
                     )
-                    ret_pw, stderr_pw = run_process_with_heartbeat(
-                        cmd_pw, job_id, "Downloading resolved stream...",
-                        timeout_sec=900.0, watch_dir=job_dir
-                    )
-                    if ret_pw == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
+                    if ok_pw:
                         success = True
                     else:
-                        stderr_text += f"\n{stderr_pw}"
+                        if err_pw:
+                            fallback_stderr += f"\n{err_pw}"
+                        if c_err_pw and not completeness_err:
+                            completeness_err = c_err_pw
 
         _normalize_unusual_video_ext(job_dir)
         downloaded_files = valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)
@@ -2191,10 +2780,8 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                 ok, reason = is_valid_upload_candidate(f, plugin, expected_is_direct_doc)
                 if not ok:
                     rejection_reasons.append(f"{f.name}: {reason}")
-            if rejection_reasons:
-                raise RuntimeError(f"Rejected invalid download candidates: {'; '.join(rejection_reasons[:3])}")
-            err_msg = stderr_text[-400:] if stderr_text else "Download failed"
-            raise RuntimeError(sanitize_text(err_msg))
+            err_msg = format_concise_error(completeness_err, primary_stderr, fallback_stderr, rejection_reasons)
+            raise RuntimeError(err_msg)
 
         target_file = max(downloaded_files, key=lambda f: f.stat().st_size)
         file_path = str(target_file)
@@ -2236,11 +2823,21 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
 
         # Rebuild & Verify Video
         if target_file.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts"):
+            pre_size = os.path.getsize(file_path)
+            pre_dur = probe_video_duration_sec(file_path)
             log_state(job_id, "rebuilding")
             call_api(f"/internal/update/{job_id}", {
                 "phase_detail": "Rebuilding seekable MP4..."
             })
             file_path = rebuild_video(file_path)
+            post_size = os.path.getsize(file_path)
+            post_dur = probe_video_duration_sec(file_path)
+            if pre_dur >= 30.0 and post_dur > 0.0 and post_dur < (pre_dur * 0.85):
+                raise RuntimeError(f"Video truncated during remux ({int(post_dur)}s vs {int(pre_dur)}s)")
+            if expected_duration_sec >= 60 and post_dur > 0.0 and post_dur < (expected_duration_sec * 0.70):
+                raise RuntimeError(f"Video shorter than expected after remux ({int(post_dur)}s vs {expected_duration_sec}s)")
+            if pre_size >= 5 * 1024 * 1024 and post_size < int(pre_size * 0.75):
+                raise RuntimeError(f"Video truncated during remux ({format_size(post_size)} vs {format_size(pre_size)})")
             log_state(job_id, "verifying")
             if not verify_video_integrity(file_path):
                 raise RuntimeError("Video failed 3-point seek integrity verification")
