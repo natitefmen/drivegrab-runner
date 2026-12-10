@@ -937,7 +937,7 @@ def build_ytdlp_cmd(
     if cookies:
         cmd.extend(["--add-header", f"Cookie:{cookies}"])
 
-    if allow_unsafe_ext or is_php_endpoint:
+    if allow_unsafe_ext or is_php_endpoint or "/get_file/" in parsed_path:
         cmd.extend(["--compat-options", "allow-unsafe-ext"])
 
     cmd.extend(["--", target_url])
@@ -1109,8 +1109,10 @@ def _is_non_downloader_ytdlp_error(stderr_text: str) -> bool:
         "No video formats found",
         "Video unavailable",
         "Requested format is not available",
+        "HTTP Error 403:",
         "HTTP Error 404:",
         "HTTP Error 410:",
+        "Unable to extract",
     )
     return any(m in stderr_text for m in markers)
 
@@ -1244,6 +1246,10 @@ def _run_ytdlp_with_speed_ladder(
         if "--downloader" in cmd_used:
             log_state(job_id, "retry_single_connection")
             call_api(f"/internal/update/{job_id}", {
+                "progress": 0.0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "speed_text": "",
                 "phase_detail": "Retrying with standard connection..."
             })
             cmd_retry = build_ytdlp_cmd(
@@ -1303,6 +1309,10 @@ def _run_ytdlp_with_speed_ladder(
             _clear_job_dir(job_dir)
             log_state(job_id, state_tag)
             call_api(f"/internal/update/{job_id}", {
+                "progress": 0.0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "speed_text": "",
                 "phase_detail": detail_msg
             })
             cmd = build_ytdlp_cmd(
@@ -1362,7 +1372,7 @@ def _infer_media_height_and_fps(text: str) -> Tuple[int, int]:
     return 0, fps
 
 
-def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int = 0) -> Tuple[int, int, int, int]:
+def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int = 0) -> Tuple[int, int, int, int, int]:
     u_low = url.lower()
     if ".m3u8" in u_low:
         fmt_score = 3 if "master" in u_low else 2
@@ -1372,11 +1382,36 @@ def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int =
         fmt_score = 1
     else:
         fmt_score = 0
+    signed_score = 1 if any(tok in u_low for tok in ("acctoken=", "token=", "sig=", "rnd=", "cv=", "hash=", "expires=")) else 0
     if 0 < height <= eff_target:
-        return (0, -height, -fmt_score, -fps)
+        return (0, -height, -signed_score, -fmt_score, -fps)
     if height > eff_target:
-        return (1, height, -fmt_score, -fps)
-    return (2, -fmt_score, -fps, 0)
+        return (1, height, -signed_score, -fmt_score, -fps)
+    return (2, -signed_score, -fmt_score, -fps, 0)
+
+
+_JUNK_EMBED_HOST_TOKENS = (
+    "hcaptcha.com", "recaptcha.net", "google.com/recaptcha", "challenges.cloudflare.com",
+    "chaturbate.com", "dreamserve.dev", "vesexihutunujo",
+    "doubleclick", "googlesyndication", "exoclick", "juicyads",
+    "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
+    "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
+)
+
+
+def _is_junk_embed_url(url_str: str) -> bool:
+    if not url_str or not isinstance(url_str, str):
+        return True
+    low = url_str.strip().lower()
+    if not low.startswith(("http://", "https://")):
+        return True
+    try:
+        host = (urllib.parse.urlparse(low).hostname or "").lower()
+    except Exception:
+        return True
+    if not host:
+        return True
+    return any(tok in host or tok in low for tok in _JUNK_EMBED_HOST_TOKENS)
 
 
 def extract_media_urls_from_html(
@@ -1406,14 +1441,37 @@ def extract_media_urls_from_html(
     ad_hosts = (
         "doubleclick", "googlesyndication", "exoclick", "juicyads",
         "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
-        "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
+        "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven",
+        "vesexihutunujo", "chaturbate", "dreamserve", "hcaptcha", "recaptcha"
     )
     junk_tokens = (
         "preview", "thumb", "sprite", "poster", "storyboard",
-        "teaser", "trailer", "avatar", "banner", ".vtt", ".jpg", ".jpeg", ".png", ".webp", ".gif"
+        "teaser", "trailer", "avatar", "banner", "/vast", "vast?", "preroll", "ad_video",
+        "upgrade=true", ".vtt", ".jpg", ".jpeg", ".png", ".webp", ".gif"
     )
 
     raw_items: List[Tuple[str, str]] = []
+
+    # 0. KVS / kt_player inline config pairs: video_url / video_alt_urlN + video_*_text
+    kvs_urls: Dict[str, str] = {}
+    kvs_texts: Dict[str, str] = {}
+    for m in re.finditer(r"""\b(video_(?:alt_)?url\d*)(_text)?\s*[:=]\s*['"]([^'"]+)['"]""", clean_html, re.IGNORECASE):
+        key_base = m.group(1).lower()
+        is_text = bool(m.group(2))
+        val = m.group(3).strip()
+        if is_text:
+            kvs_texts[key_base] = val
+        elif val.startswith(("http://", "https://", "//")):
+            kvs_urls[key_base] = val
+    for k_base, k_url in kvs_urls.items():
+        k_low = k_url.lower()
+        # Skip non-media upsell links (e.g. ?upgrade=true)
+        if not (
+            "/get_file/" in k_low
+            or any(ext in k_low for ext in (".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov"))
+        ):
+            continue
+        raw_items.append((k_url, kvs_texts.get(k_base, "")))
 
     # 1. <source ... src="..." ...> (quoted or unquoted src)
     for m in re.finditer(r'<source\b([^>]+)>', clean_html, re.IGNORECASE):
@@ -1659,12 +1717,19 @@ def format_concise_error(
         return sanitize_text(f"Rejected invalid download: {'; '.join(rejection_reasons[:2])}")[:380]
 
     def _strip_boilerplate(line_txt: str) -> str:
-        return re.sub(
+        cleaned = re.sub(
             r'\s*If you believe this is an error,\s*please report this issue on\b.*$',
             '',
             line_txt,
             flags=re.IGNORECASE
-        ).strip()
+        )
+        cleaned = re.sub(
+            r'\s*;?\s*please report this issue on\b.*$',
+            '',
+            cleaned,
+            flags=re.IGNORECASE
+        )
+        return cleaned.strip()
 
     def _extract_error_lines(text: str) -> List[str]:
         if not text:
@@ -1862,11 +1927,16 @@ def resolve_with_playwright(
         ad_hosts = (
             "doubleclick", "googlesyndication", "exoclick", "juicyads",
             "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
-            "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
+            "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven",
+            "vesexihutunujo", "chaturbate", "dreamserve", "hcaptcha", "recaptcha"
         )
         preview_junk_tokens = (
-            "preview", "thumb", "sprite", "poster", "storyboard", "teaser", "trailer"
+            "preview", "thumb", "sprite", "poster", "storyboard", "teaser", "trailer",
+            "/vast", "vast?", "preroll", "ad_video"
         )
+        page_roots = {extract_root_host(u) for u in valid_urls if u}
+        if page_url:
+            page_roots.add(extract_root_host(page_url))
         dns_cache: Dict[str, bool] = {}
 
         def handle_route(route):
@@ -1878,6 +1948,10 @@ def resolve_with_playwright(
                     return
                 h = (p.hostname or "").lower()
                 if any(ad in h for ad in ad_hosts):
+                    route.abort()
+                    return
+                pq_route = f"{p.path or ''}?{p.query or ''}".lower()
+                if any(tok in pq_route for tok in ("/vast", "vast?", "preroll", "ad_video")):
                     route.abort()
                     return
                 if route.request.resource_type in ("image", "font"):
@@ -1904,6 +1978,24 @@ def resolve_with_playwright(
         found_streams: List[Dict[str, Any]] = []
         dom_html_streams: List[Dict[str, Any]] = []
 
+        def _parse_resp_total_bytes(headers: Optional[Dict[str, str]]) -> int:
+            if not headers:
+                return 0
+            cr = headers.get("content-range") or headers.get("Content-Range") or ""
+            m_cr = re.search(r'/(\d+)\s*$', cr)
+            if m_cr:
+                try:
+                    return int(m_cr.group(1))
+                except Exception:
+                    pass
+            cl = headers.get("content-length") or headers.get("Content-Length") or ""
+            if cl.isdigit():
+                try:
+                    return int(cl)
+                except Exception:
+                    pass
+            return 0
+
         def check_stream(
             u_target: str,
             status: Optional[int],
@@ -1914,6 +2006,9 @@ def resolve_with_playwright(
                 return
             try:
                 p_u = urllib.parse.urlparse(u_target)
+                h_u = (p_u.hostname or "").lower()
+                if any(ad in h_u for ad in ad_hosts):
+                    return
                 pq_low = f"{p_u.path or ''}?{p_u.query or ''}".lower()
                 if any(jt in pq_low for jt in preview_junk_tokens):
                     return
@@ -1931,6 +2026,14 @@ def resolve_with_playwright(
             )
 
             if is_master or is_hls or is_dash or is_direct_media:
+                total_b = _parse_resp_total_bytes(headers)
+                u_root = extract_root_host(u_target)
+                is_small_third_party = (
+                    is_direct_media
+                    and not (is_master or is_hls or is_dash)
+                    and 0 < total_b < (15 * 1024 * 1024)
+                    and u_root not in page_roots
+                )
                 if is_master and status in (200, 206):
                     prio = 0
                 elif is_hls and status in (200, 206):
@@ -1941,8 +2044,10 @@ def resolve_with_playwright(
                     prio = 3
                 elif is_dash:
                     prio = 4
-                elif is_direct_media and status in (200, 206):
+                elif is_direct_media and status in (200, 206) and not is_small_third_party:
                     prio = 5
+                elif is_direct_media and status in (200, 206):
+                    prio = 7
                 else:
                     prio = 6
 
@@ -1950,6 +2055,8 @@ def resolve_with_playwright(
                     "url": u_target,
                     "prio": prio,
                     "status": status,
+                    "content_length": total_b,
+                    "is_small_third_party": is_small_third_party,
                     "headers": headers or {},
                     "referer": frame_referer or (headers.get("referer") if headers else "") or ""
                 })
@@ -2118,7 +2225,7 @@ def resolve_with_playwright(
                             pass
 
             if (
-                any(_is_verified_net(s) and _is_fresh(s["url"]) for s in found_streams)
+                any(_is_verified_net(s) and not s.get("is_small_third_party") and _is_fresh(s["url"]) for s in found_streams)
                 or any(_is_fresh(d["url"]) for d in dom_html_streams)
             ):
                 break
@@ -2127,12 +2234,17 @@ def resolve_with_playwright(
             h_v, fps_v = _infer_media_height_and_fps(x["url"])
             return (
                 0 if _is_fresh(x["url"]) else 1,
+                1 if x.get("is_small_third_party") else 0,
                 x["prio"],
                 _rank_media_candidate_key(h_v, x["url"], eff_target, fps_v),
             )
 
-        verified_net = sorted(
-            [s for s in found_streams if _is_verified_net(s)],
+        verified_net_primary = sorted(
+            [s for s in found_streams if _is_verified_net(s) and not s.get("is_small_third_party")],
+            key=_net_sort_key
+        )
+        verified_net_small_3p = sorted(
+            [s for s in found_streams if _is_verified_net(s) and s.get("is_small_third_party")],
             key=_net_sort_key
         )
         unverified_net = sorted(
@@ -2154,10 +2266,10 @@ def resolve_with_playwright(
             )
         )
 
-        # Build up to 3 ranked deduplicated {url, referer} entries (deprioritizing exclude_url)
+        # Build up to 3 ranked deduplicated {url, referer} entries (deprioritizing small 3P ad clips & exclude_url)
         default_ref = page.url or page_url
         ordered_raw: List[Dict[str, str]] = []
-        for s in verified_net:
+        for s in verified_net_primary:
             if _is_fresh(s["url"]):
                 ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
         for d in ranked_dom:
@@ -2166,8 +2278,11 @@ def resolve_with_playwright(
         for s in unverified_net:
             if _is_fresh(s["url"]):
                 ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
+        for s in verified_net_small_3p:
+            if _is_fresh(s["url"]):
+                ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
         # Excluded URLs only as last-resort fallback if nothing else exists
-        for s in verified_net:
+        for s in verified_net_primary + verified_net_small_3p:
             if not _is_fresh(s["url"]):
                 ordered_raw.append({"url": s["url"], "referer": s.get("referer") or default_ref})
         for d in ranked_dom:
@@ -2922,35 +3037,49 @@ def _normalize_unusual_video_ext(job_dir: str) -> None:
             if p.stat().st_size < 50 * 1024:
                 continue
             with open(p, "rb") as f:
-                prefix = f.read(512).strip().lower()
+                raw_header = f.read(512)
+            prefix = raw_header.strip().lower()
             if any(prefix.startswith(sp) for sp in skip_prefixes):
                 continue
 
-            proc = subprocess.run(
-                [
-                    "ffprobe", "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=codec_type,codec_name:format=format_name",
-                    "-of", "json", str(p)
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-            )
-            if proc.returncode != 0:
-                continue
-            info = json.loads(proc.stdout.decode("utf-8", errors="replace"))
-            streams = info.get("streams") or []
-            if not any(s.get("codec_type") == "video" for s in streams):
-                continue
+            ext = ""
+            ffprobe_bin = shutil.which("ffprobe")
+            if ffprobe_bin:
+                try:
+                    proc = subprocess.run(
+                        [
+                            ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "stream=codec_type,codec_name:format=format_name",
+                            "-of", "json", str(p)
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                    )
+                    if proc.returncode == 0:
+                        info = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+                        streams = info.get("streams") or []
+                        if any(s.get("codec_type") == "video" for s in streams):
+                            fmt_name = (info.get("format") or {}).get("format_name", "").lower()
+                            if "webm" in fmt_name:
+                                ext = ".webm"
+                            elif "matroska" in fmt_name:
+                                ext = ".mkv"
+                            else:
+                                ext = ".mp4"
+                except Exception:
+                    ext = ""
 
-            fmt_name = (info.get("format") or {}).get("format_name", "").lower()
-            if "webm" in fmt_name:
-                ext = ".webm"
-            elif "matroska" in fmt_name:
-                ext = ".mkv"
-            else:
-                ext = ".mp4"
+            # Magic-byte fallback if ffprobe is unavailable or failed on a quirky header
+            if not ext:
+                if len(raw_header) >= 12 and raw_header[4:8] == b"ftyp":
+                    ext = ".mp4"
+                elif len(raw_header) >= 4 and raw_header[:4] == b"\x1a\x45\xdf\xa3":
+                    ext = ".webm" if b"webm" in raw_header[:64].lower() else ".mkv"
+
+            if not ext:
+                continue
 
             base_stem = p.stem or "video"
             target = p.with_name(f"{base_stem}{ext}")
@@ -3005,11 +3134,11 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         try:
             parsed_embeds = json.loads(raw_embeds)
             if isinstance(parsed_embeds, list):
-                embed_urls = [u.strip() for u in parsed_embeds if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+                embed_urls = [u.strip() for u in parsed_embeds if isinstance(u, str) and not _is_junk_embed_url(u)]
         except Exception:
             pass
     elif isinstance(raw_embeds, list):
-        embed_urls = [u.strip() for u in raw_embeds if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+        embed_urls = [u.strip() for u in raw_embeds if isinstance(u, str) and not _is_junk_embed_url(u)]
 
     raw_is_manifest = (urllib.parse.urlparse(raw_url).path or "").lower().endswith((".m3u8", ".m3u", ".mpd"))
 
@@ -3152,11 +3281,15 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     _clear_job_dir(job_dir)
                     log_state(job_id, "item_impersonate_fallback")
                     call_api(f"/internal/update/{job_id}", {
+                        "progress": 0.0,
+                        "downloaded_bytes": 0,
+                        "total_bytes": 0,
+                        "speed_text": "",
                         "phase_detail": "Resolving crawled item with browser impersonation..."
                     })
                     ok_imp, err_imp, c_err_imp = _run_ytdlp_with_speed_ladder(
                         raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                        target_height=target_height, user_agent=None, referer=referer, cookies=cookies,
+                        target_height=effective_target_height, user_agent=None, referer=referer, cookies=cookies,
                         impersonate="chrome", timeout_sec=900.0,
                         initial_phase_detail="Downloading item via browser impersonation...",
                         expected_size_bytes=expected_size_bytes,
@@ -3171,6 +3304,48 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                             fallback_stderr += f"\n{err_imp}"
                         if c_err_imp and not completeness_err:
                             completeness_err = c_err_imp
+
+                        # Fast direct-HTTP escaped/KVS source resolver for crawled watch pages before Playwright
+                        target_cookies = cookies if (cookies and extract_root_host(raw_url) in cookie_hosts) else None
+                        http_res = resolve_media_from_page_http(
+                            raw_url,
+                            referer=referer or raw_url,
+                            cookies=target_cookies,
+                            user_agent=user_agent,
+                            target_height=effective_target_height,
+                            exclude_url="",
+                        )
+                        if http_res and http_res.get("urls"):
+                            for cand_u in http_res["urls"][:2]:
+                                _clear_job_dir(job_dir)
+                                call_api(f"/internal/update/{job_id}", {
+                                    "progress": 0.0,
+                                    "downloaded_bytes": 0,
+                                    "total_bytes": 0,
+                                    "speed_text": "",
+                                    "phase_detail": "Downloading resolved stream..."
+                                })
+                                ok_h, err_h, c_err_h = _run_ytdlp_with_speed_ladder(
+                                    cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                                    target_height=effective_target_height,
+                                    user_agent=None,
+                                    referer=http_res["referer"],
+                                    cookies=(http_res.get("cookies") or target_cookies),
+                                    impersonate="chrome",
+                                    timeout_sec=900.0,
+                                    initial_phase_detail="Downloading resolved stream...",
+                                    expected_size_bytes=expected_size_bytes,
+                                    expected_duration_sec=expected_duration_sec,
+                                    enforce_expected_size=False,
+                                    root_host=root_host
+                                )
+                                if ok_h:
+                                    success = True
+                                    break
+                                if err_h:
+                                    fallback_stderr += f"\n{err_h}"
+                                if c_err_h and not completeness_err:
+                                    completeness_err = c_err_h
                 else:
                     extractor_targets: List[str] = []
                     if page_url and page_url != raw_url:
@@ -3186,6 +3361,10 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         _clear_job_dir(job_dir)
                         log_state(job_id, "page_fallback")
                         call_api(f"/internal/update/{job_id}", {
+                            "progress": 0.0,
+                            "downloaded_bytes": 0,
+                            "total_bytes": 0,
+                            "speed_text": "",
                             "phase_detail": "CDN stalled — resolving via page extractor..."
                         })
                         ok_fb, err_fb, c_err_fb = _run_ytdlp_with_speed_ladder(
@@ -3219,6 +3398,13 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         if http_res and http_res.get("urls"):
                             for cand_u in http_res["urls"][:2]:
                                 _clear_job_dir(job_dir)
+                                call_api(f"/internal/update/{job_id}", {
+                                    "progress": 0.0,
+                                    "downloaded_bytes": 0,
+                                    "total_bytes": 0,
+                                    "speed_text": "",
+                                    "phase_detail": "Downloading resolved stream..."
+                                })
                                 ok_h, err_h, c_err_h = _run_ytdlp_with_speed_ladder(
                                     cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
                                     target_height=effective_target_height,
@@ -3248,6 +3434,10 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                 _clear_job_dir(job_dir)
                 log_state(job_id, "resolving_stream")
                 call_api(f"/internal/update/{job_id}", {
+                    "progress": 0.0,
+                    "downloaded_bytes": 0,
+                    "total_bytes": 0,
+                    "speed_text": "",
                     "phase_detail": "Resolving stream via headless browser..."
                 })
                 if is_crawled_item:

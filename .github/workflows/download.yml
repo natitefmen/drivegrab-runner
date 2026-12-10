@@ -27,6 +27,7 @@ jobs:
           set +x
           NEED_APT=""
           command -v 7z >/dev/null 2>&1 || command -v 7za >/dev/null 2>&1 || NEED_APT="$NEED_APT p7zip-full"
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || NEED_APT="$NEED_APT ffmpeg"
           command -v aria2c >/dev/null 2>&1 || NEED_APT="$NEED_APT aria2"
           if [ -n "$NEED_APT" ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq $NEED_APT
