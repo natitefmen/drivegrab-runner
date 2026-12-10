@@ -872,6 +872,42 @@ def _clear_job_dir(job_dir: str) -> None:
     os.makedirs(job_dir, exist_ok=True)
 
 
+_IP_BOUND_WAF_COOKIE_PREFIXES = (
+    "bunny_shield",
+    "cf_chl_",
+    "_px",
+)
+_IP_BOUND_WAF_COOKIE_EXACT = {
+    "cf_clearance",
+    "__cf_bm",
+    "datadome",
+    "_abck",
+    "bm_sz",
+    "ak_bmsc",
+    "kt_acctoken",
+}
+
+
+def strip_ip_bound_waf_cookies(cookie_str: Optional[str]) -> str:
+    if not cookie_str:
+        return ""
+    kept: List[str] = []
+    for part in str(cookie_str).split(";"):
+        piece = part.strip()
+        if not piece or "=" not in piece:
+            continue
+        name, _val = piece.split("=", 1)
+        name_low = name.strip().lower()
+        if not name_low:
+            continue
+        if name_low in _IP_BOUND_WAF_COOKIE_EXACT or any(
+            name_low.startswith(pref) for pref in _IP_BOUND_WAF_COOKIE_PREFIXES
+        ):
+            continue
+        kept.append(piece)
+    return "; ".join(kept)
+
+
 def build_ytdlp_cmd(
     target_url: str,
     job_dir: str,
@@ -929,15 +965,17 @@ def build_ytdlp_cmd(
 
     if impersonate:
         cmd.extend(["--impersonate", impersonate])
-    elif user_agent:
-        cmd.extend(["--user-agent", user_agent])
+    else:
+        if user_agent:
+            cmd.extend(["--user-agent", user_agent])
+        cmd.extend(["--add-header", "Accept-Language:en-US,en;q=0.9"])
 
     if referer:
         cmd.extend(["--add-header", f"Referer:{referer}"])
     if cookies:
         cmd.extend(["--add-header", f"Cookie:{cookies}"])
 
-    if allow_unsafe_ext or is_php_endpoint or "/get_file/" in parsed_path:
+    if allow_unsafe_ext or is_php_endpoint or "/get_file/" in parsed_path or "/get_video/" in parsed_path:
         cmd.extend(["--compat-options", "allow-unsafe-ext"])
 
     cmd.extend(["--", target_url])
@@ -1566,13 +1604,12 @@ def resolve_media_from_page_http(
         return None
 
     max_bytes = 1024 * 1024  # 1 MiB cap
-    headers: Dict[str, str] = {
+    sanitized_cookies = strip_ip_bound_waf_cookies(cookies) or None
+    base_headers: Dict[str, str] = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Referer": referer or target_url,
     }
-    if cookies:
-        headers["Cookie"] = cookies
 
     def _is_text_like_ct(ct_val: str) -> bool:
         low = (ct_val or "").split(";", 1)[0].strip().lower()
@@ -1584,6 +1621,19 @@ def resolve_media_from_page_http(
             or "application/javascript" in low
             or "application/x-javascript" in low
             or "application/json" in low
+        )
+
+    def _looks_like_waf_challenge(text: str) -> bool:
+        if not text:
+            return False
+        low = text[:32768].lower()
+        return (
+            "bunny_shield" in low
+            or "bunny-shield" in low
+            or "establishing a secure connection" in low
+            or "cf-challenge" in low
+            or "just a moment..." in low
+            or "challenge-platform" in low
         )
 
     def _merge_cookies(base_cookie_str: Optional[str], extra_pairs: List[Tuple[str, str]]) -> str:
@@ -1599,92 +1649,121 @@ def resolve_media_from_page_http(
                 jar[k.strip()] = (v or "").strip()
         return "; ".join(f"{k}={v}" for k, v in jar.items())
 
-    html_text = ""
+    def _fetch_once(cookie_hdr: Optional[str]) -> Tuple[int, str, str, List[Tuple[str, str]]]:
+        req_headers = dict(base_headers)
+        if cookie_hdr:
+            req_headers["Cookie"] = cookie_hdr
+        html_out = ""
+        f_url = target_url
+        r_cookies: List[Tuple[str, str]] = []
+        status_code = 0
+        fetched = False
+
+        try:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            resp = None
+            try:
+                resp = cffi_requests.get(
+                    target_url,
+                    headers=req_headers,
+                    impersonate="chrome",
+                    timeout=20,
+                    allow_redirects=True,
+                    stream=True,
+                )
+                fetched = True
+                status_code = int(getattr(resp, "status_code", 200) or 200)
+                f_url = str(getattr(resp, "url", None) or target_url)
+                if not is_ssrf_safe_url(f_url):
+                    return (0, "", "", [])
+                ct_hdr = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
+                if status_code not in (401, 403) and not _is_text_like_ct(ct_hdr):
+                    return (status_code, f_url, "", [])
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=32768):
+                    if not chunk:
+                        continue
+                    remaining = max_bytes - len(buf)
+                    if remaining <= 0:
+                        break
+                    buf.extend(chunk[:remaining])
+                    if len(buf) >= max_bytes:
+                        break
+                html_out = buf.decode("utf-8", errors="replace")
+                try:
+                    if getattr(resp, "cookies", None):
+                        for ck_k, ck_v in resp.cookies.items():
+                            r_cookies.append((str(ck_k), str(ck_v)))
+                except Exception:
+                    pass
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+        except ImportError:
+            fetched = False
+        except Exception:
+            fetched = False
+
+        if not fetched:
+            ua = (
+                user_agent
+                if (user_agent and "Mozilla" in user_agent and "Mobile" not in user_agent)
+                else "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            urllib_headers = dict(req_headers)
+            urllib_headers["User-Agent"] = ua
+            try:
+                req = urllib.request.Request(target_url, headers=urllib_headers)
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    status_code = int(getattr(resp, "status", 200) or 200)
+                    f_url = resp.geturl() or target_url
+                    if not is_ssrf_safe_url(f_url):
+                        return (0, "", "", [])
+                    ct_hdr = resp.headers.get("Content-Type", "")
+                    if not _is_text_like_ct(ct_hdr):
+                        return (status_code, f_url, "", [])
+                    raw_bytes = resp.read(max_bytes)
+                    html_out = raw_bytes.decode("utf-8", errors="replace")
+                    try:
+                        for sc in resp.headers.get_all("Set-Cookie") or []:
+                            first_part = sc.split(";", 1)[0].strip()
+                            if "=" in first_part:
+                                ck_k, ck_v = first_part.split("=", 1)
+                                r_cookies.append((ck_k.strip(), ck_v.strip()))
+                    except Exception:
+                        pass
+            except urllib.error.HTTPError as he:
+                return (int(getattr(he, "code", 0) or 0), target_url, "", [])
+            except Exception:
+                return (0, "", "", [])
+
+        return (status_code, f_url, html_out, r_cookies)
+
+    attempts: List[Optional[str]] = [sanitized_cookies, None] if sanitized_cookies else [None]
+    ranked: List[Tuple[int, str]] = []
     final_url = target_url
+    used_cookie_base: Optional[str] = None
     resp_cookie_pairs: List[Tuple[str, str]] = []
 
-    fetched = False
-    try:
-        from curl_cffi import requests as cffi_requests  # type: ignore
-        resp = None
-        try:
-            resp = cffi_requests.get(
-                target_url,
-                headers=headers,
-                impersonate="chrome",
-                timeout=20,
-                allow_redirects=True,
-                stream=True,
-            )
-            fetched = True
-            final_url = str(getattr(resp, "url", None) or target_url)
-            if not is_ssrf_safe_url(final_url):
-                return None
-            ct_hdr = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
-            if not _is_text_like_ct(ct_hdr):
-                return None
-            buf = bytearray()
-            for chunk in resp.iter_content(chunk_size=32768):
-                if not chunk:
-                    continue
-                remaining = max_bytes - len(buf)
-                if remaining <= 0:
-                    break
-                buf.extend(chunk[:remaining])
-                if len(buf) >= max_bytes:
-                    break
-            html_text = buf.decode("utf-8", errors="replace")
-            try:
-                if getattr(resp, "cookies", None):
-                    for ck_k, ck_v in resp.cookies.items():
-                        resp_cookie_pairs.append((str(ck_k), str(ck_v)))
-            except Exception:
-                pass
-        finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-    except ImportError:
-        fetched = False
-    except Exception:
-        fetched = False
+    for attempt_cookies in attempts:
+        status_code, f_url, html_text, r_cookies = _fetch_once(attempt_cookies)
+        if not f_url or not is_ssrf_safe_url(f_url):
+            continue
+        if status_code in (401, 403) or _looks_like_waf_challenge(html_text):
+            continue
+        if not html_text:
+            continue
+        cand_ranked = extract_media_urls_from_html(html_text, f_url, target_height=target_height)
+        if cand_ranked:
+            ranked = cand_ranked
+            final_url = f_url
+            used_cookie_base = attempt_cookies
+            resp_cookie_pairs = r_cookies
+            break
 
-    if not fetched:
-        ua = (
-            user_agent
-            if (user_agent and "Mozilla" in user_agent and "Mobile" not in user_agent)
-            else "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        )
-        urllib_headers = dict(headers)
-        urllib_headers["User-Agent"] = ua
-        try:
-            req = urllib.request.Request(target_url, headers=urllib_headers)
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                final_url = resp.geturl() or target_url
-                if not is_ssrf_safe_url(final_url):
-                    return None
-                ct_hdr = resp.headers.get("Content-Type", "")
-                if not _is_text_like_ct(ct_hdr):
-                    return None
-                raw_bytes = resp.read(max_bytes)
-                html_text = raw_bytes.decode("utf-8", errors="replace")
-                try:
-                    for sc in resp.headers.get_all("Set-Cookie") or []:
-                        first_part = sc.split(";", 1)[0].strip()
-                        if "=" in first_part:
-                            ck_k, ck_v = first_part.split("=", 1)
-                            resp_cookie_pairs.append((ck_k.strip(), ck_v.strip()))
-                except Exception:
-                    pass
-        except Exception:
-            return None
-
-    if not html_text or not is_ssrf_safe_url(final_url):
-        return None
-
-    ranked = extract_media_urls_from_html(html_text, final_url, target_height=target_height)
     if not ranked:
         return None
 
@@ -1697,7 +1776,7 @@ def resolve_media_from_page_http(
     if not urls:
         return None
 
-    merged_cookies = _merge_cookies(cookies, resp_cookie_pairs)
+    merged_cookies = _merge_cookies(used_cookie_base, resp_cookie_pairs)
     return {
         "urls": urls,
         "referer": final_url,
@@ -1889,7 +1968,12 @@ def resolve_with_playwright(
 
         launch_kwargs: Dict[str, Any] = {
             "headless": True,
-            "args": ["--no-sandbox", "--disable-dev-shm-usage", "--autoplay-policy=no-user-gesture-required"]
+            "args": [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--autoplay-policy=no-user-gesture-required",
+                "--disable-blink-features=AutomationControlled",
+            ]
         }
         if chrome_path:
             launch_kwargs["executable_path"] = chrome_path
@@ -1906,10 +1990,15 @@ def resolve_with_playwright(
             viewport={"width": 1280, "height": 720},
             java_script_enabled=True
         )
+        try:
+            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+        except Exception:
+            pass
 
-        if cookies and page_url and is_ssrf_safe_url(page_url):
+        clean_pw_cookies = strip_ip_bound_waf_cookies(cookies)
+        if clean_pw_cookies and page_url and is_ssrf_safe_url(page_url):
             cookie_list = []
-            for part in cookies.split(";"):
+            for part in clean_pw_cookies.split(";"):
                 if "=" in part:
                     k, v = part.strip().split("=", 1)
                     if k.strip():
@@ -3170,6 +3259,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         )
 
         is_crawled_item = plugin in ("webpage_crawl", "tube_grid", "ytdlp_playlist", "browser_batch")
+        clean_cookies = strip_ip_bound_waf_cookies(cookies) or None
 
         # 1. Cyberlocker / multi-file host lane
         if plugin == "cyberdrop-dl" or is_cyberdrop_supported_host(raw_url):
@@ -3214,13 +3304,13 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     "phase_detail": "Resolving stream via headless browser..."
                 })
                 pw_stream = resolve_with_playwright(
-                    [raw_url], raw_url, cookies or "", user_agent or "",
+                    [raw_url], raw_url, clean_cookies or "", user_agent or "",
                     target_height=target_height
                 )
                 if pw_stream and pw_stream.get("url"):
                     stream_url = pw_stream["url"]
                     pw_ref = pw_stream.get("referer") or raw_url
-                    pw_cook = pw_stream.get("cookies") or cookies
+                    pw_cook = pw_stream.get("cookies") or clean_cookies
                     pw_ua = pw_stream.get("user_agent") or user_agent
                     success = download_direct_with_aria2_or_curl(
                         stream_url, job_dir, safe_name, job_id,
@@ -3263,9 +3353,10 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
 
         else:
             # Generic yt-dlp lane (adaptive 16 -> 8 -> 4 -> 1 speed ladder + completeness gate)
+            primary_cookies = clean_cookies if is_crawled_item else cookies
             success, primary_stderr, c_err_primary = _run_ytdlp_with_speed_ladder(
                 raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                target_height=target_height, user_agent=user_agent, referer=referer, cookies=cookies,
+                target_height=target_height, user_agent=user_agent, referer=referer, cookies=primary_cookies,
                 timeout_sec=2100.0, initial_phase_detail="Downloading via yt-dlp...",
                 expected_size_bytes=expected_size_bytes,
                 expected_duration_sec=expected_duration_sec,
@@ -3289,7 +3380,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     })
                     ok_imp, err_imp, c_err_imp = _run_ytdlp_with_speed_ladder(
                         raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                        target_height=effective_target_height, user_agent=None, referer=referer, cookies=cookies,
+                        target_height=effective_target_height, user_agent=None, referer=referer, cookies=clean_cookies,
                         impersonate="chrome", timeout_sec=900.0,
                         initial_phase_detail="Downloading item via browser impersonation...",
                         expected_size_bytes=expected_size_bytes,
@@ -3306,7 +3397,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                             completeness_err = c_err_imp
 
                         # Fast direct-HTTP escaped/KVS source resolver for crawled watch pages before Playwright
-                        target_cookies = cookies if (cookies and extract_root_host(raw_url) in cookie_hosts) else None
+                        target_cookies = clean_cookies if (clean_cookies and extract_root_host(raw_url) in cookie_hosts) else None
                         http_res = resolve_media_from_page_http(
                             raw_url,
                             referer=referer or raw_url,
@@ -3330,7 +3421,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                                     target_height=effective_target_height,
                                     user_agent=None,
                                     referer=http_res["referer"],
-                                    cookies=(http_res.get("cookies") or target_cookies),
+                                    cookies=(http_res.get("cookies") or None),
                                     impersonate="chrome",
                                     timeout_sec=900.0,
                                     initial_phase_detail="Downloading resolved stream...",
@@ -3369,7 +3460,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         })
                         ok_fb, err_fb, c_err_fb = _run_ytdlp_with_speed_ladder(
                             ext_target, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                            target_height=effective_target_height, user_agent=None, referer=ext_target, cookies=cookies,
+                            target_height=effective_target_height, user_agent=None, referer=ext_target, cookies=clean_cookies,
                             impersonate="chrome", timeout_sec=900.0,
                             initial_phase_detail="Downloading via page extractor...",
                             expected_size_bytes=expected_size_bytes,
@@ -3386,7 +3477,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                             completeness_err = c_err_fb
 
                         # Fast direct-HTTP escaped-source resolver before launching headless Chromium
-                        target_cookies = cookies if (cookies and extract_root_host(ext_target) in cookie_hosts) else None
+                        target_cookies = clean_cookies if (clean_cookies and extract_root_host(ext_target) in cookie_hosts) else None
                         http_res = resolve_media_from_page_http(
                             ext_target,
                             referer=ext_target,
@@ -3410,7 +3501,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                                     target_height=effective_target_height,
                                     user_agent=None,
                                     referer=http_res["referer"],
-                                    cookies=(http_res.get("cookies") or target_cookies),
+                                    cookies=(http_res.get("cookies") or None),
                                     impersonate="chrome",
                                     timeout_sec=900.0,
                                     initial_phase_detail="Downloading resolved stream...",
@@ -3461,14 +3552,14 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     pw_nav_target = page_url or (embed_urls[0] if embed_urls else raw_url)
 
                 pw_stream = resolve_with_playwright(
-                    candidates, pw_nav_target, cookies or "", user_agent or "",
+                    candidates, pw_nav_target, clean_cookies or "", user_agent or "",
                     target_height=effective_target_height,
                     referer=referer or "",
                     exclude_url=raw_url
                 )
                 if pw_stream and pw_stream.get("url"):
                     pw_ref = pw_stream.get("referer") or referer
-                    pw_cook = pw_stream.get("cookies") or cookies
+                    pw_cook = pw_stream.get("cookies") or clean_cookies
                     pw_ua = pw_stream.get("user_agent") or user_agent
                     pw_entries = (
                         pw_stream.get("candidates")
