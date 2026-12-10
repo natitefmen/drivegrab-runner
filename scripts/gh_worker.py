@@ -4,6 +4,8 @@ import json
 import time
 import re
 import socket
+import ssl
+import http.client
 import ipaddress
 import urllib.request
 import urllib.error
@@ -27,7 +29,8 @@ GDRIVE_CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
 GDRIVE_CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 GDRIVE_REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
-CHUNK_SIZE = 32 * 1024 * 1024  # 32 MiB (33,554,432 bytes, exact multiple of 256 KiB)
+CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB default (128 MiB for >=256 MiB files; exact multiple of 256 KiB)
+UPLOAD_STREAM_BLOCK_SIZE = 256 * 1024  # 256 KiB streaming block size
 RUNNER_START_TIME = time.monotonic()
 
 _CURRENT_SUBPROC: Optional[subprocess.Popen] = None
@@ -263,8 +266,12 @@ class GoogleDriveUploader:
             self.token_expiry = now + expires_in
             return self.access_token
 
+    @staticmethod
+    def select_chunk_size(file_size: int) -> int:
+        return (128 * 1024 * 1024) if file_size >= (256 * 1024 * 1024) else (64 * 1024 * 1024)
+
     def initiate_resumable_session(self, filename: str, folder_id: str, content_type: str, file_size: int, job_id: str) -> str:
-        url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable"
+        url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size"
         metadata: Dict[str, Any] = {"name": filename}
         if folder_id and folder_id != "root":
             metadata["parents"] = [folder_id]
@@ -312,127 +319,348 @@ class GoogleDriveUploader:
                 raise
         raise RuntimeError("Google Drive initiate session failed after retries")
 
-    def upload_file(self, file_path: str, filename: str, folder_id: str, job_id: str, on_progress=None) -> Dict[str, Any]:
+    def _start_resumable_session(
+        self,
+        filename: str,
+        folder_id: str,
+        content_type: str,
+        file_size: int,
+        job_id: str
+    ) -> Tuple[str, urllib.parse.ParseResult, str]:
+        upload_uri = self.initiate_resumable_session(filename, folder_id, content_type, file_size, job_id)
+        parsed_uri = urllib.parse.urlparse(upload_uri)
+        path_and_query = parsed_uri.path + (f"?{parsed_uri.query}" if parsed_uri.query else "")
+        return upload_uri, parsed_uri, path_and_query
+
+    @staticmethod
+    def _open_conn(parsed_uri: urllib.parse.ParseResult) -> http.client.HTTPConnection:
+        host = parsed_uri.hostname or ""
+        if parsed_uri.scheme == "http" and host in ("127.0.0.1", "localhost"):
+            conn: http.client.HTTPConnection = http.client.HTTPConnection(host, parsed_uri.port or 80, timeout=60)
+        else:
+            conn = http.client.HTTPSConnection(
+                host,
+                parsed_uri.port or 443,
+                timeout=60,
+                context=ssl.create_default_context()
+            )
+        conn.connect()
+        try:
+            if conn.sock:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        except Exception:
+            pass
+        return conn
+
+    @staticmethod
+    def _query_resumable_offset(
+        conn: http.client.HTTPConnection,
+        path_and_query: str,
+        access_token: str,
+        file_size: int
+    ) -> Tuple[str, Any]:
+        conn.putrequest("PUT", path_and_query)
+        if access_token:
+            conn.putheader("Authorization", f"Bearer {access_token}")
+        conn.putheader("Content-Length", "0")
+        conn.putheader("Content-Range", f"bytes */{file_size}")
+        conn.putheader("Connection", "keep-alive")
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        if resp.status == 308:
+            range_hdr = resp.getheader("Range") or ""
+            m = re.search(r'bytes=0-(\d+)', range_hdr)
+            return ("resume", int(m.group(1)) + 1) if m else ("resume", 0)
+        if resp.status in (200, 201):
+            data = json.loads(resp_body.decode("utf-8", errors="replace")) if resp_body else {}
+            return ("done", data)
+        if resp.status == 401:
+            return ("unauthorized", None)
+        if resp.status in (404, 410):
+            return ("expired", None)
+        raise RuntimeError(f"Drive offset query failed (HTTP {resp.status})")
+
+    def upload_file(
+        self,
+        file_path: str,
+        filename: str,
+        folder_id: str,
+        job_id: str,
+        on_progress=None,
+        chunk_size_override: Optional[int] = None
+    ) -> Dict[str, Any]:
         global _CURRENT_SESSION_URL
         file_size = os.path.getsize(file_path)
+        if file_size <= 0:
+            raise RuntimeError("Cannot upload empty file")
+
         content_type, _ = mimetypes.guess_type(file_path)
         if not content_type:
             content_type = "video/mp4" if file_path.lower().endswith((".mp4", ".mkv", ".webm")) else "application/octet-stream"
 
-        session_url = self.initiate_resumable_session(filename, folder_id, content_type, file_size, job_id)
-        _CURRENT_SESSION_URL = session_url
+        chunk_size = (
+            chunk_size_override
+            if (chunk_size_override and chunk_size_override > 0)
+            else self.select_chunk_size(file_size)
+        )
 
-        offset = 0
-        last_report = time.monotonic()
+        upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
+            filename, folder_id, content_type, file_size, job_id
+        )
+        _CURRENT_SESSION_URL = upload_uri
 
-        with open(file_path, "rb") as f:
-            while offset < file_size:
-                f.seek(offset)
-                chunk_data = f.read(CHUNK_SIZE)
-                chunk_len = len(chunk_data)
-                end = offset + chunk_len - 1
+        prog_lock = threading.Lock()
+        prog_state: Dict[str, Any] = {
+            "uploaded": 0,
+            "last_sent_bytes": -1,
+            "last_sent_t": 0.0,
+        }
+        stop_event = threading.Event()
+        abort_holder: List[Optional[BaseException]] = [None]
+        reporter_thread: Optional[threading.Thread] = None
 
-                headers = {
-                    "Content-Length": str(chunk_len),
-                    "Content-Range": f"bytes {offset}-{end}/{file_size}"
-                }
+        if on_progress is not None:
+            def _reporter():
+                prev_bytes = 0
+                prev_t = time.monotonic()
+                ema_bps = 0.0
+                speed_text = ""
+                while not stop_event.wait(0.75):
+                    now = time.monotonic()
+                    with prog_lock:
+                        uploaded = int(prog_state["uploaded"])
+                        last_sent_bytes = int(prog_state["last_sent_bytes"])
+                        last_sent_t = float(prog_state["last_sent_t"])
 
-                chunk_uploaded = False
-                chunk_start = time.monotonic()
-                for attempt in range(1, 9):
-                    req = urllib.request.Request(session_url, data=chunk_data, headers=headers, method="PUT")
-                    try:
-                        with urllib.request.urlopen(req, timeout=120) as resp:
-                            if resp.status in (200, 201):
-                                data = json.loads(resp.read().decode("utf-8"))
-                                _CURRENT_SESSION_URL = None
-                                return data
-                    except urllib.error.HTTPError as he:
-                        if he.code == 308:
-                            range_hdr = he.headers.get("Range")
-                            if range_hdr:
-                                m = re.search(r'bytes=0-(\d+)', range_hdr)
-                                if m:
-                                    offset = int(m.group(1)) + 1
-                                else:
-                                    offset += chunk_len
-                            else:
-                                offset += chunk_len
-                            chunk_uploaded = True
-                            break
+                    dt = now - prev_t
+                    delta = uploaded - prev_bytes
+                    if delta > 0 and dt >= 0.2:
+                        inst_bps = delta / dt
+                        ema_bps = inst_bps if ema_bps <= 0.0 else (0.6 * inst_bps + 0.4 * ema_bps)
+                        if ema_bps >= 1024 * 1024:
+                            speed_text = f"{(ema_bps / (1024 * 1024)):.1f} MB/s"
+                        else:
+                            speed_text = f"{(ema_bps / 1024):.0f} KB/s"
+                        prev_bytes = uploaded
+                        prev_t = now
+                    elif delta < 0:
+                        prev_bytes = uploaded
+                        prev_t = now
 
-                        err_body = he.read().decode("utf-8", errors="replace")
-                        if is_drive_retryable_error(he.code, err_body) and attempt < 8:
-                            retry_after = he.headers.get("Retry-After")
-                            if retry_after and retry_after.isdigit():
-                                delay = min(90.0, float(retry_after))
-                            else:
-                                delay = min(90.0, (2 ** attempt) * 2.5) + random.uniform(0.5, 2.5)
-
-                            call_api(f"/internal/update/{job_id}", {
-                                "phase_detail": f"Drive quota backoff ({int(delay)}s)..."
-                            })
-                            log_state(job_id, "retry_backoff", f"DRIVE_{he.code}")
-                            time.sleep(delay)
-
-                            # Probe session offset
-                            probe_req = urllib.request.Request(
-                                session_url,
-                                data=b"",
-                                headers={"Content-Range": f"bytes */{file_size}"},
-                                method="PUT"
-                            )
-                            try:
-                                with urllib.request.urlopen(probe_req, timeout=30) as p_resp:
-                                    if p_resp.status in (200, 201):
-                                        data = json.loads(p_resp.read().decode("utf-8"))
-                                        _CURRENT_SESSION_URL = None
-                                        return data
-                            except urllib.error.HTTPError as p_he:
-                                if p_he.code == 308:
-                                    p_range = p_he.headers.get("Range")
-                                    if p_range:
-                                        pm = re.search(r'bytes=0-(\d+)', p_range)
-                                        if pm:
-                                            offset = int(pm.group(1)) + 1
-                                            f.seek(offset)
-                                            chunk_data = f.read(CHUNK_SIZE)
-                                            chunk_len = len(chunk_data)
-                                            end = offset + chunk_len - 1
-                                            headers = {
-                                                "Content-Length": str(chunk_len),
-                                                "Content-Range": f"bytes {offset}-{end}/{file_size}"
-                                            }
-                            continue
-                        raise RuntimeError(f"Google Drive chunk upload error {he.code}: {err_body[:200]}")
-                    except Exception as e:
-                        if isinstance(e, ControlAbort):
-                            raise
-                        if attempt < 8:
-                            delay = min(90.0, (2 ** attempt) * 2.5) + random.uniform(0.5, 2.5)
-                            time.sleep(delay)
-                            continue
-                        raise
-
-                chunk_elapsed = max(0.001, time.monotonic() - chunk_start)
-                speed_bps = chunk_len / chunk_elapsed
-                if speed_bps >= 1024 * 1024:
-                    speed_text = f"{(speed_bps / (1024 * 1024)):.1f} MB/s"
-                else:
-                    speed_text = f"{(speed_bps / 1024):.0f} KB/s"
-
-                now = time.monotonic()
-                if (now - last_report >= 1.0) or (offset >= file_size):
-                    last_report = now
-                    pct = min(99.0, (offset / max(1, file_size)) * 100.0)
-                    if on_progress:
+                    if uploaded != last_sent_bytes or (now - last_sent_t) >= 2.0:
+                        pct = min(99.0, (uploaded / max(1, file_size)) * 100.0)
                         try:
-                            on_progress(pct, offset, file_size, speed_text)
-                        except TypeError:
-                            on_progress(pct, offset, file_size)
+                            try:
+                                on_progress(pct, uploaded, file_size, speed_text)
+                            except TypeError:
+                                on_progress(pct, uploaded, file_size)
+                            with prog_lock:
+                                prog_state["last_sent_bytes"] = uploaded
+                                prog_state["last_sent_t"] = now
+                        except ControlAbort as ca:
+                            abort_holder[0] = ca
+                            stop_event.set()
+                            break
+                        except Exception:
+                            pass
 
-        _CURRENT_SESSION_URL = None
-        return {}
+            reporter_thread = threading.Thread(target=_reporter, daemon=True)
+            reporter_thread.start()
+
+        class _RetryableChunkError(Exception):
+            pass
+
+        conn: Optional[http.client.HTTPConnection] = None
+        offset = 0
+        retries = 0
+        max_retries = 6
+        session_restarts = 0
+        max_session_restarts = 2
+
+        def _close_conn():
+            nonlocal conn
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+
+        try:
+            with open(file_path, "rb") as f:
+                while offset < file_size:
+                    if abort_holder[0] is not None:
+                        raise abort_holder[0]
+
+                    try:
+                        if conn is None:
+                            conn = self._open_conn(parsed_uri)
+                        token = self.get_access_token()
+
+                        f.seek(offset)
+                        chunk_len = min(chunk_size, file_size - offset)
+                        end = offset + chunk_len - 1
+
+                        conn.putrequest("PUT", path_and_query)
+                        if token:
+                            conn.putheader("Authorization", f"Bearer {token}")
+                        conn.putheader("Content-Length", str(chunk_len))
+                        conn.putheader("Content-Type", "application/octet-stream")
+                        conn.putheader("Content-Range", f"bytes {offset}-{end}/{file_size}")
+                        conn.putheader("Connection", "keep-alive")
+                        conn.endheaders()
+
+                        sent_in_chunk = 0
+                        while sent_in_chunk < chunk_len:
+                            if abort_holder[0] is not None:
+                                raise abort_holder[0]
+                            block = f.read(min(UPLOAD_STREAM_BLOCK_SIZE, chunk_len - sent_in_chunk))
+                            if not block:
+                                raise IOError("Unexpected EOF while streaming upload chunk")
+                            conn.send(block)
+                            sent_in_chunk += len(block)
+                            with prog_lock:
+                                prog_state["uploaded"] = offset + sent_in_chunk
+
+                        resp = conn.getresponse()
+                        resp_body = resp.read()
+                        resp_status = resp.status
+                        conn_hdr = (resp.getheader("Connection") or "").lower()
+                        range_hdr = resp.getheader("Range") or ""
+
+                        if resp_status in (200, 201):
+                            data = json.loads(resp_body.decode("utf-8", errors="replace")) if resp_body else {}
+                            with prog_lock:
+                                prog_state["uploaded"] = file_size
+                            _CURRENT_SESSION_URL = None
+                            return data
+
+                        if resp_status == 308:
+                            m = re.search(r'bytes=0-(\d+)', range_hdr)
+                            offset = (int(m.group(1)) + 1) if m else (end + 1)
+                            with prog_lock:
+                                prog_state["uploaded"] = offset
+                            retries = 0
+                            if conn_hdr == "close":
+                                _close_conn()
+                            continue
+
+                        if resp_status == 401:
+                            _close_conn()
+                            retries += 1
+                            if retries > max_retries:
+                                raise RuntimeError("Drive upload failed (HTTP 401)")
+                            token = self.get_access_token(force_refresh=True)
+                            conn = self._open_conn(parsed_uri)
+                            q_status, q_val = self._query_resumable_offset(conn, path_and_query, token, file_size)
+                            if q_status == "done":
+                                _CURRENT_SESSION_URL = None
+                                return q_val
+                            if q_status == "resume":
+                                offset = int(q_val)
+                                with prog_lock:
+                                    prog_state["uploaded"] = offset
+                                continue
+                            if q_status == "expired":
+                                _close_conn()
+                                if session_restarts < max_session_restarts:
+                                    session_restarts += 1
+                                    upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
+                                        filename, folder_id, content_type, file_size, job_id
+                                    )
+                                    _CURRENT_SESSION_URL = upload_uri
+                                    offset = 0
+                                    retries = 0
+                                    with prog_lock:
+                                        prog_state["uploaded"] = 0
+                                    continue
+                                raise RuntimeError("Drive upload session expired (HTTP 401)")
+                            continue
+
+                        if resp_status in (404, 410):
+                            _close_conn()
+                            if session_restarts < max_session_restarts:
+                                session_restarts += 1
+                                upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
+                                    filename, folder_id, content_type, file_size, job_id
+                                )
+                                _CURRENT_SESSION_URL = upload_uri
+                                offset = 0
+                                retries = 0
+                                with prog_lock:
+                                    prog_state["uploaded"] = 0
+                                continue
+                            raise RuntimeError(f"Drive upload session expired (HTTP {resp_status})")
+
+                        err_text = resp_body.decode("utf-8", errors="replace")
+                        is_retryable_403 = (
+                            resp_status == 403
+                            and "storageQuotaExceeded" not in err_text
+                            and any(tok in err_text for tok in ("rateLimitExceeded", "userRateLimitExceeded", "Queries"))
+                        )
+                        if resp_status in (429, 500, 502, 503, 504) or is_retryable_403:
+                            raise _RetryableChunkError(f"HTTP {resp_status}")
+
+                        raise RuntimeError(f"Drive upload failed (HTTP {resp_status})")
+
+                    except (ControlAbort, RuntimeError):
+                        raise
+                    except (http.client.HTTPException, OSError, ssl.SSLError, _RetryableChunkError) as exc:
+                        _close_conn()
+                        retries += 1
+                        if retries > max_retries:
+                            raise RuntimeError(f"Drive upload failed after {max_retries} retries ({type(exc).__name__})")
+                        delay = min(30.0, 2.0 ** retries) + random.uniform(0.0, 1.0)
+                        time.sleep(delay)
+                        if abort_holder[0] is not None:
+                            raise abort_holder[0]
+                        try:
+                            token = self.get_access_token()
+                            conn = self._open_conn(parsed_uri)
+                            q_status, q_val = self._query_resumable_offset(conn, path_and_query, token, file_size)
+                            if q_status == "unauthorized":
+                                _close_conn()
+                                token = self.get_access_token(force_refresh=True)
+                                conn = self._open_conn(parsed_uri)
+                                q_status, q_val = self._query_resumable_offset(conn, path_and_query, token, file_size)
+                            if q_status == "done":
+                                _CURRENT_SESSION_URL = None
+                                return q_val
+                            if q_status == "expired":
+                                _close_conn()
+                                if session_restarts < max_session_restarts:
+                                    session_restarts += 1
+                                    upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
+                                        filename, folder_id, content_type, file_size, job_id
+                                    )
+                                    _CURRENT_SESSION_URL = upload_uri
+                                    offset = 0
+                                    retries = 0
+                                    with prog_lock:
+                                        prog_state["uploaded"] = 0
+                                    continue
+                                raise RuntimeError("Drive upload session expired during recovery")
+                            if q_status == "resume":
+                                offset = int(q_val)
+                                with prog_lock:
+                                    prog_state["uploaded"] = offset
+                        except (ControlAbort, RuntimeError):
+                            raise
+                        except Exception:
+                            _close_conn()
+                            continue
+
+            _CURRENT_SESSION_URL = None
+            return {}
+        finally:
+            stop_event.set()
+            if reporter_thread is not None:
+                reporter_thread.join(timeout=5.0)
+            _close_conn()
+            if abort_holder[0] is not None:
+                raise abort_holder[0]
 
 
 def rebuild_video(input_path: str) -> str:
@@ -721,7 +949,7 @@ def run_process_with_heartbeat(
     job_id: str,
     phase_detail: str,
     timeout_sec: float = 2100.0,
-    heartbeat_interval: float = 1.5,
+    heartbeat_interval: float = 0.75,
     stall_timeout_sec: Optional[float] = 120.0,
     watch_dir: Optional[str] = None,
     stats_out: Optional[Dict[str, Any]] = None
@@ -806,7 +1034,7 @@ def run_process_with_heartbeat(
 
     try:
         while proc.poll() is None:
-            time.sleep(0.3)
+            time.sleep(0.2)
             now = time.monotonic()
 
             if watch_dir:
