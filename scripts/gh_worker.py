@@ -18,6 +18,7 @@ import random
 import threading
 import collections
 import base64
+import html
 from typing import Optional, List, Dict, Any, Tuple
 
 # Configuration
@@ -2693,6 +2694,19 @@ def _build_cyberdrop_cmd(
     return cmd
 
 
+def _unescape_js_url(raw: str) -> str:
+    if not raw:
+        return ""
+    s = raw.strip()
+    try:
+        s = json.loads(f'"{s.replace(chr(34), chr(92) + chr(34))}"')
+    except Exception:
+        s = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), s)
+        s = re.sub(r'\\x([0-9a-fA-F]{2})', lambda m: chr(int(m.group(1), 16)), s)
+        s = s.replace(r"\/", "/").replace(r"\'", "'")
+    return html.unescape(s).strip()
+
+
 def resolve_signed_media_item(
     item_url: str,
     cookies: str = "",
@@ -2766,18 +2780,18 @@ def resolve_signed_media_item(
             re.IGNORECASE
         )
         if m_src:
-            direct_url = m_src.group(1).replace(r"\/", "/")
+            direct_url = _unescape_js_url(m_src.group(1))
             if is_ssrf_safe_url(direct_url):
                 extracted_name = ""
                 m_h1 = re.search(r'<h1[^>]*>([^<]+)</h1>', page_html, re.IGNORECASE)
                 if m_h1:
-                    extracted_name = m_h1.group(1).strip()
+                    extracted_name = html.unescape(m_h1.group(1)).strip()
                 if not extracted_name:
                     m_title = re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.IGNORECASE)
                     if m_title:
-                        extracted_name = m_title.group(1).strip()
+                        extracted_name = html.unescape(m_title.group(1)).strip()
                 if not extracted_name:
-                    extracted_name = os.path.basename(urllib.parse.urlparse(direct_url).path)
+                    extracted_name = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(direct_url).path))
                 return {
                     "url": direct_url,
                     "filename": extracted_name,
@@ -2785,8 +2799,8 @@ def resolve_signed_media_item(
                 }
         return None
 
-    js_cdn = m_cdn.group(1).replace(r"\/", "/")
-    sign_url = m_sign.group(1).replace(r"\/", "/")
+    js_cdn = _unescape_js_url(m_cdn.group(1))
+    sign_url = _unescape_js_url(m_sign.group(1))
 
     parsed_sign = urllib.parse.urlparse(sign_url)
     if parsed_sign.scheme != "https" or not is_ssrf_safe_url(sign_url):
@@ -2870,13 +2884,13 @@ def resolve_signed_media_item(
     extracted_name = ""
     m_h1 = re.search(r'<h1[^>]*>([^<]+)</h1>', page_html, re.IGNORECASE)
     if m_h1:
-        extracted_name = m_h1.group(1).strip()
+        extracted_name = html.unescape(m_h1.group(1)).strip()
     if not extracted_name:
         m_title = re.search(r'<title[^>]*>([^<]+)</title>', page_html, re.IGNORECASE)
         if m_title:
-            extracted_name = m_title.group(1).strip()
+            extracted_name = html.unescape(m_title.group(1)).strip()
     if not extracted_name:
-        extracted_name = os.path.basename(parsed_cdn.path)
+        extracted_name = urllib.parse.unquote(os.path.basename(parsed_cdn.path))
 
     return {
         "url": direct_cdn_url,
