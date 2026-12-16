@@ -33,16 +33,16 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq $NEED_APT
           fi
 
-      - name: Compute Monthly Cache Key
+      - name: Compute Weekly Cache Key
         id: meta
-        run: echo "month=$(date +%Y-%m)" >> $GITHUB_OUTPUT
+        run: echo "week=$(date +%Y-W%V)" >> $GITHUB_OUTPUT
 
       - name: Cache Virtualenv
         uses: actions/cache@v4
         id: venv-cache
         with:
           path: ~/.cache/drivegrab-venv
-          key: dg-venv-u2404-${{ steps.meta.outputs.month }}-v60
+          key: dg-venv-u2404-${{ steps.meta.outputs.week }}-v61
 
       - name: Install Dependencies
         if: steps.venv-cache.outputs.cache-hit != 'true'
@@ -51,6 +51,16 @@ jobs:
           python -m venv ~/.cache/drivegrab-venv
           ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
           ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+
+      - name: Verify Cached Virtualenv
+        run: |
+          set +x
+          if ! ~/.cache/drivegrab-venv/bin/python -c "import yt_dlp, curl_cffi, playwright" 2>/dev/null; then
+            rm -rf ~/.cache/drivegrab-venv
+            python -m venv ~/.cache/drivegrab-venv
+            ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
+            ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+          fi
 
       - name: Execute Silent Media Sync
         env:

@@ -19,7 +19,7 @@ import threading
 import collections
 import base64
 import html
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Callable
 
 # Configuration
 JOB_ID = os.environ.get("JOB_ID", "").strip()
@@ -227,11 +227,29 @@ def call_api(endpoint: str, data: Optional[dict] = None) -> dict:
     return res_data
 
 
+_HTTP_429_RE = re.compile(
+    r'(?:http\s+error\s+429|status(?:\s+code)?[:=\s]+429|errorcode=22[^0-9\n]*429|\b429\s+too\s+many\s+requests|too\s+many\s+requests)',
+    re.IGNORECASE,
+)
+_HTTP_503_RE = re.compile(
+    r'(?:http\s+error\s+503|status(?:\s+code)?[:=\s]+503|errorcode=22[^0-9\n]*503|\b503\s+service\s+unavailable)',
+    re.IGNORECASE,
+)
+
+
+def _is_http_429(text: str) -> bool:
+    return bool(text and _HTTP_429_RE.search(text))
+
+
+def _is_transient_rate_limit(text: str) -> bool:
+    return bool(text and (_HTTP_429_RE.search(text) or _HTTP_503_RE.search(text)))
+
+
 def report_host_cooldown(host: str, seconds: int = 60, reason: str = "") -> None:
     try:
         call_api("/internal/host_cooldown", {
             "host": host,
-            "seconds": seconds,
+            "cooldown_seconds": seconds,
             "reason": reason
         })
     except Exception:
@@ -1300,7 +1318,7 @@ def _run_ytdlp_with_speed_ladder(
                 cmd_retry, job_id, "Downloading via yt-dlp (standard connection)...",
                 timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats_retry
             )
-            if root_host and ("429" in stderr_r or "Too Many Requests" in stderr_r):
+            if root_host and _is_http_429(stderr_r):
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret_r == 0:
                 cand_r, reason_r = _select_complete_candidate(
@@ -1330,7 +1348,7 @@ def _run_ytdlp_with_speed_ladder(
         cmd, job_id, initial_phase_detail,
         timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
     )
-    if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+    if root_host and _is_http_429(stderr):
         report_host_cooldown(root_host, 60, "Rate limited (429)")
     if ret == 0:
         return _verify_or_retry_single(cmd, stderr, dl_stats)
@@ -1342,9 +1360,15 @@ def _run_ytdlp_with_speed_ladder(
             (4, True, "retry_4_connections", "Retrying with 4 connections...", "Downloading via yt-dlp (4 connections)..."),
             (1, False, "retry_single_connection", "Retrying with standard connection...", "Downloading via yt-dlp (standard connection)..."),
         )
-        for conns, use_a2, state_tag, detail_msg, proc_msg in step_tiers:
+        for tier_idx, (conns, use_a2, state_tag, detail_msg, proc_msg) in enumerate(step_tiers):
             if ret == 0 or _is_non_downloader_ytdlp_error(stderr):
                 break
+            if _is_transient_rate_limit(stderr):
+                backoff_s = min(12, 4 * (tier_idx + 1))
+                call_api(f"/internal/update/{job_id}", {
+                    "phase_detail": f"Rate limited — backing off {backoff_s}s..."
+                })
+                time.sleep(backoff_s)
             _clear_job_dir(job_dir)
             log_state(job_id, state_tag)
             call_api(f"/internal/update/{job_id}", {
@@ -1363,7 +1387,7 @@ def _run_ytdlp_with_speed_ladder(
                 cmd, job_id, proc_msg,
                 timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
             )
-            if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+            if root_host and _is_http_429(stderr):
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret == 0:
                 return _verify_or_retry_single(cmd, stderr, dl_stats)
@@ -1381,7 +1405,7 @@ def _run_ytdlp_with_speed_ladder(
             cmd, job_id, "Retrying unusual extension stream...",
             timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
         )
-        if root_host and ("429" in stderr or "Too Many Requests" in stderr):
+        if root_host and _is_http_429(stderr):
             report_host_cooldown(root_host, 60, "Rate limited (429)")
         if ret == 0:
             return _verify_or_retry_single(cmd, stderr, dl_stats)
@@ -1411,7 +1435,7 @@ def _infer_media_height_and_fps(text: str) -> Tuple[int, int]:
     return 0, fps
 
 
-def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int = 0) -> Tuple[int, int, int, int, int]:
+def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int = 0) -> Tuple[int, int, int, int, int, int]:
     u_low = url.lower()
     if ".m3u8" in u_low:
         fmt_score = 3 if "master" in u_low else 2
@@ -1421,12 +1445,13 @@ def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int =
         fmt_score = 1
     else:
         fmt_score = 0
+    non_av1 = 0 if ("-av1." in u_low or "_av1." in u_low) else 1
     signed_score = 1 if any(tok in u_low for tok in ("acctoken=", "token=", "sig=", "rnd=", "cv=", "hash=", "expires=")) else 0
     if 0 < height <= eff_target:
-        return (0, -height, -signed_score, -fmt_score, -fps)
+        return (0, -height, -signed_score, -fmt_score, -non_av1, -fps)
     if height > eff_target:
-        return (1, height, -signed_score, -fmt_score, -fps)
-    return (2, -signed_score, -fmt_score, -fps, 0)
+        return (1, height, -signed_score, -fmt_score, -non_av1, -fps)
+    return (2, -signed_score, -fmt_score, -non_av1, -fps, 0)
 
 
 _JUNK_EMBED_HOST_TOKENS = (
@@ -1548,9 +1573,25 @@ def extract_media_urls_from_html(
                     hint_parts.append(val)
         raw_items.append((src_val, " ".join(hint_parts)))
 
-    # 3. Quoted direct media URLs inside inline player scripts
+    # 3. Quoted direct media URLs inside inline player scripts (absolute & root-relative)
     for m in re.finditer(
         r'''["']((?:https?:)?//[^"'<>\s]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov)(?:[?/#][^"'<>\s]*)?)["']''',
+        clean_html,
+        re.IGNORECASE,
+    ):
+        raw_items.append((m.group(1), ""))
+
+    # 3b. Direct download anchors (/dload/, /get_file/, /get_video/) including relative hrefs (e.g. eporner)
+    for m in re.finditer(
+        r'''<a\b[^>]+href\s*=\s*["']([^"'<>\s]*(?:/dload/|/get_file/|/get_video/)[^"'<>\s]*)["']''',
+        clean_html,
+        re.IGNORECASE,
+    ):
+        raw_items.append((m.group(1), ""))
+
+    # 3c. Root-relative quoted direct media paths
+    for m in re.finditer(
+        r'''["'](/[^"'<>\s]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov)(?:[?/#][^"'<>\s]*)?)["']''',
         clean_html,
         re.IGNORECASE,
     ):
@@ -2906,7 +2947,9 @@ def download_direct_with_aria2_or_curl(
     job_id: str,
     referer: Optional[str] = None,
     cookies: Optional[str] = None,
-    user_agent: Optional[str] = None
+    user_agent: Optional[str] = None,
+    re_resolve_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+    root_host: str = ""
 ) -> bool:
     valid_exts = (
         ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts",
@@ -2936,12 +2979,35 @@ def download_direct_with_aria2_or_curl(
             target_fn = f"media_{job_id[:8]}.mp4"
 
     ua = user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    cur_url = url
+    cur_referer = referer
+    re_resolved_once = False
+
+    def _try_re_resolve() -> bool:
+        nonlocal cur_url, cur_referer, re_resolved_once
+        if re_resolved_once or re_resolve_fn is None:
+            return False
+        re_resolved_once = True
+        try:
+            call_api(f"/internal/update/{job_id}", {
+                "phase_detail": "Refreshing signed CDN link..."
+            })
+            fresh = re_resolve_fn()
+            if fresh and fresh.get("url"):
+                cur_url = fresh["url"]
+                if fresh.get("referer"):
+                    cur_referer = fresh["referer"]
+                return True
+        except Exception:
+            pass
+        return False
 
     aria2_bin = shutil.which("aria2c")
     if aria2_bin:
-        for conns in (16, 8, 4):
+        backoff_count = 0
+        for conns in (8, 4, 1):
             _clear_job_dir(job_dir)
-            max_tries, retry_wait = ("3", "1") if conns >= 8 else ("5", "2")
+            max_tries, retry_wait = ("3", "2") if conns >= 4 else ("5", "3")
             cmd_a2 = [
                 aria2_bin,
                 "-x", str(conns),
@@ -2960,16 +3026,17 @@ def download_direct_with_aria2_or_curl(
                 "--summary-interval=1",
                 "--dir", job_dir,
                 "--out", target_fn,
-                f"--user-agent={ua}"
+                f"--user-agent={ua}",
+                "--header=Accept-Language: en-US,en;q=0.9"
             ]
-            if referer:
-                cmd_a2.append(f"--header=Referer: {referer}")
+            if cur_referer:
+                cmd_a2.append(f"--header=Referer: {cur_referer}")
             if cookies:
                 cmd_a2.append(f"--header=Cookie: {cookies}")
-            cmd_a2.append(url)
+            cmd_a2.append(cur_url)
 
             dl_stats: Dict[str, Any] = {}
-            ret_a2, _ = run_process_with_heartbeat(
+            ret_a2, stderr_a2 = run_process_with_heartbeat(
                 cmd_a2, job_id, f"Downloading directly via aria2c ({conns} conns)...",
                 timeout_sec=2100.0, watch_dir=job_dir, stats_out=dl_stats
             )
@@ -2989,70 +3056,97 @@ def download_direct_with_aria2_or_curl(
                     )
                     if ok_comp:
                         return True
+            else:
+                if root_host and _is_http_429(stderr_a2):
+                    report_host_cooldown(root_host, 60, "Rate limited (429)")
+                is_rl = _is_transient_rate_limit(stderr_a2)
+                is_expired = bool(re.search(r'(?:status(?:\s+code)?[:=\s]+(?:403|410)|errorcode=22)', stderr_a2 or "", re.I))
+                if is_rl:
+                    backoff_s = 10 if backoff_count == 0 else 20
+                    backoff_count += 1
+                    call_api(f"/internal/update/{job_id}", {
+                        "phase_detail": f"CDN busy — backing off {backoff_s}s..."
+                    })
+                    time.sleep(backoff_s)
+                if is_rl or is_expired:
+                    _try_re_resolve()
             _clear_job_dir(job_dir)
 
     # Step 3: Clear job_dir before urllib fallback
-    _clear_job_dir(job_dir)
-    target_path = pathlib.Path(job_dir) / target_fn
-    headers = {"User-Agent": ua}
-    if referer:
-        headers["Referer"] = referer
-    if cookies:
-        headers["Cookie"] = cookies
+    for u_attempt in range(2):
+        _clear_job_dir(job_dir)
+        target_path = pathlib.Path(job_dir) / target_fn
+        headers = {
+            "User-Agent": ua,
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if cur_referer:
+            headers["Referer"] = cur_referer
+        if cookies:
+            headers["Cookie"] = cookies
 
-    try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            if resp.status == 200:
-                tot_len = int(resp.headers.get("Content-Length", "0"))
-                cd_header = resp.headers.get("Content-Disposition", "")
-                if "filename=" in cd_header:
-                    m_fn = re.search(r'filename=["\']?([^"\';\r\n]+)', cd_header)
-                    if m_fn:
-                        cd_fn = sanitize_filename(m_fn.group(1).strip())
-                        if any(cd_fn.lower().endswith(ext) for ext in valid_exts):
-                            target_fn = cd_fn
-                            target_path = pathlib.Path(job_dir) / target_fn
+        try:
+            req = urllib.request.Request(cur_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if resp.status == 200:
+                    tot_len = int(resp.headers.get("Content-Length", "0"))
+                    cd_header = resp.headers.get("Content-Disposition", "")
+                    if "filename=" in cd_header:
+                        m_fn = re.search(r'filename=["\']?([^"\';\r\n]+)', cd_header)
+                        if m_fn:
+                            cd_fn = sanitize_filename(m_fn.group(1).strip())
+                            if any(cd_fn.lower().endswith(ext) for ext in valid_exts):
+                                target_fn = cd_fn
+                                target_path = pathlib.Path(job_dir) / target_fn
 
-                dl_bytes = 0
-                last_hb_bytes = 0
-                last_active = time.monotonic()
-                last_hb = time.monotonic()
-                with open(target_path, "wb") as out_f:
-                    while True:
-                        chunk = resp.read(64 * 1024)
-                        if not chunk:
-                            break
-                        out_f.write(chunk)
-                        dl_bytes += len(chunk)
-                        last_active = time.monotonic()
-                        now = time.monotonic()
-                        if now - last_hb >= 1.5:
-                            elapsed = max(0.001, now - last_hb)
-                            bytes_diff = dl_bytes - last_hb_bytes
-                            speed_bps = bytes_diff / elapsed
-                            speed_text = f"{speed_bps / (1024 * 1024):.1f} MB/s" if speed_bps >= 1024 * 1024 else f"{speed_bps / 1024:.0f} KB/s"
-                            last_hb = now
-                            last_hb_bytes = dl_bytes
+                    dl_bytes = 0
+                    last_hb_bytes = 0
+                    last_active = time.monotonic()
+                    last_hb = time.monotonic()
+                    with open(target_path, "wb") as out_f:
+                        while True:
+                            chunk = resp.read(64 * 1024)
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            dl_bytes += len(chunk)
+                            last_active = time.monotonic()
+                            now = time.monotonic()
+                            if now - last_hb >= 1.5:
+                                elapsed = max(0.001, now - last_hb)
+                                bytes_diff = dl_bytes - last_hb_bytes
+                                speed_bps = bytes_diff / elapsed
+                                speed_text = f"{speed_bps / (1024 * 1024):.1f} MB/s" if speed_bps >= 1024 * 1024 else f"{speed_bps / 1024:.0f} KB/s"
+                                last_hb = now
+                                last_hb_bytes = dl_bytes
 
-                            dl_pct = (dl_bytes / tot_len * 100.0) if tot_len > 0 else 0.0
-                            call_api(f"/internal/update/{job_id}", {
-                                "progress": min(99.0, max(0.0, dl_pct)),
-                                "downloaded_bytes": dl_bytes,
-                                "total_bytes": tot_len,
-                                "speed_text": speed_text,
-                                "phase_detail": "Downloading"
-                            })
-                        if time.monotonic() - last_active > 25:
-                            raise TimeoutError("Stall watchdog triggered in streaming download")
-                if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
-                    actual_sz = target_path.stat().st_size
-                    if tot_len >= 5 * 1024 * 1024 and actual_sz < int(tot_len * 0.95):
-                        _clear_job_dir(job_dir)
-                        return False
-                    return True
-    except Exception:
-        pass
+                                dl_pct = (dl_bytes / tot_len * 100.0) if tot_len > 0 else 0.0
+                                call_api(f"/internal/update/{job_id}", {
+                                    "progress": min(99.0, max(0.0, dl_pct)),
+                                    "downloaded_bytes": dl_bytes,
+                                    "total_bytes": tot_len,
+                                    "speed_text": speed_text,
+                                    "phase_detail": "Downloading"
+                                })
+                            if time.monotonic() - last_active > 25:
+                                raise TimeoutError("Stall watchdog triggered in streaming download")
+                    if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
+                        actual_sz = target_path.stat().st_size
+                        if tot_len >= 5 * 1024 * 1024 and actual_sz < int(tot_len * 0.95):
+                            _clear_job_dir(job_dir)
+                            return False
+                        return True
+        except urllib.error.HTTPError as he:
+            if he.code == 429 and root_host:
+                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            if u_attempt == 0 and he.code in (403, 410, 429, 503):
+                if he.code in (429, 503):
+                    time.sleep(10)
+                _try_re_resolve()
+                continue
+            break
+        except Exception:
+            break
 
     return False
 
@@ -3295,7 +3389,9 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     success = download_direct_with_aria2_or_curl(
                         direct_url, job_dir, pref_name, job_id,
                         referer=resolved.get("referer") or raw_url,
-                        cookies=cookies, user_agent=user_agent
+                        cookies=cookies, user_agent=user_agent,
+                        re_resolve_fn=lambda: resolve_signed_media_item(raw_url, cookies=clean_cookies or "", user_agent=user_agent or ""),
+                        root_host=root_host
                     )
 
             # Step 2: Cyberdrop-dl invocation
@@ -3306,7 +3402,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     cd_cmd, job_id, "Downloading via cyberdrop-dl...",
                     timeout_sec=900.0, watch_dir=job_dir
                 )
-                if "429" in primary_stderr or "Too Many Requests" in primary_stderr:
+                if _is_http_429(primary_stderr):
                     report_host_cooldown(root_host, 60, "Rate limited (429)")
                 if ret == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
                     success = True
@@ -3328,7 +3424,8 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     pw_ua = pw_stream.get("user_agent") or user_agent
                     success = download_direct_with_aria2_or_curl(
                         stream_url, job_dir, safe_name, job_id,
-                        referer=pw_ref, cookies=pw_cook, user_agent=pw_ua
+                        referer=pw_ref, cookies=pw_cook, user_agent=pw_ua,
+                        root_host=root_host
                     )
                     if not success:
                         _clear_job_dir(job_dir)
@@ -3360,7 +3457,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                 g_cmd, job_id, "Downloading via gallery-dl...",
                 timeout_sec=900.0, watch_dir=job_dir
             )
-            if "429" in primary_stderr or "Too Many Requests" in primary_stderr:
+            if _is_http_429(primary_stderr):
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret == 0 and len(valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)) > 0:
                 success = True
@@ -3455,6 +3552,12 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     extractor_targets: List[str] = []
                     if page_url and page_url != raw_url:
                         extractor_targets.append(page_url)
+                    for candidate_u in (page_url or "", raw_url or ""):
+                        m_ep = re.search(r'eporner\.com/dload/([a-zA-Z0-9]+)/', candidate_u, re.IGNORECASE)
+                        if m_ep:
+                            ep_watch = f"https://www.eporner.com/video-{m_ep.group(1)}/"
+                            if ep_watch != raw_url and ep_watch not in extractor_targets:
+                                extractor_targets.append(ep_watch)
                     for eu in embed_urls:
                         if eu and eu != raw_url and eu not in extractor_targets:
                             extractor_targets.append(eu)
