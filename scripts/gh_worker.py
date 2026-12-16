@@ -3504,10 +3504,15 @@ def download_direct_with_aria2_or_curl(
                     _try_re_resolve()
             _clear_job_dir(job_dir)
 
-    # Step 3: Clear job_dir before urllib fallback
-    for u_attempt in range(2):
-        _clear_job_dir(job_dir)
-        target_path = pathlib.Path(job_dir) / target_fn
+    # Step 3: Clear job_dir before resumable urllib fallback (preserves bytes across mid-stream CDN drops!)
+    _clear_job_dir(job_dir)
+    target_path = pathlib.Path(job_dir) / target_fn
+    dl_bytes = 0
+    tot_len = 0
+
+    for u_attempt in range(5):
+        if tot_len > 0 and dl_bytes >= tot_len:
+            break
         headers = {
             "User-Agent": ua,
             "Accept-Language": "en-US,en;q=0.9",
@@ -3516,32 +3521,51 @@ def download_direct_with_aria2_or_curl(
             headers["Referer"] = cur_referer
         if cookies:
             headers["Cookie"] = cookies
+        if dl_bytes > 0:
+            headers["Range"] = f"bytes={dl_bytes}-"
 
         try:
             req = urllib.request.Request(cur_url, headers=headers)
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                if resp.status == 200:
-                    tot_len = int(resp.headers.get("Content-Length", "0"))
-                    cd_header = resp.headers.get("Content-Disposition", "")
-                    if "filename=" in cd_header:
-                        m_fn = re.search(r'filename=["\']?([^"\';\r\n]+)', cd_header)
-                        if m_fn:
-                            cd_fn = sanitize_filename(m_fn.group(1).strip())
-                            if any(cd_fn.lower().endswith(ext) for ext in valid_exts):
-                                target_fn = cd_fn
-                                target_path = pathlib.Path(job_dir) / target_fn
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                if resp.status in (200, 206):
+                    cr_hdr = resp.headers.get("Content-Range", "")
+                    m_cr = re.search(r'/(\d+)\s*$', cr_hdr)
+                    if m_cr:
+                        tot_len = int(m_cr.group(1))
+                    elif resp.status == 200:
+                        cl_val = int(resp.headers.get("Content-Length", "0") or "0")
+                        if cl_val > 0:
+                            tot_len = cl_val
 
-                    dl_bytes = 0
-                    last_hb_bytes = 0
+                    if dl_bytes == 0:
+                        cd_header = resp.headers.get("Content-Disposition", "")
+                        if "filename=" in cd_header:
+                            m_fn = re.search(r'filename=["\']?([^"\';\r\n]+)', cd_header)
+                            if m_fn:
+                                cd_fn = sanitize_filename(m_fn.group(1).strip())
+                                if any(cd_fn.lower().endswith(ext) for ext in valid_exts):
+                                    target_fn = cd_fn
+                                    target_path = pathlib.Path(job_dir) / target_fn
+
+                    if dl_bytes > 0 and resp.status == 200:
+                        dl_bytes = 0
+                        open_mode = "wb"
+                    else:
+                        open_mode = "ab" if dl_bytes > 0 else "wb"
+
+                    last_hb_bytes = dl_bytes
                     last_active = time.monotonic()
                     last_hb = time.monotonic()
-                    with open(target_path, "wb") as out_f:
+                    got_this_pass = 0
+                    with open(target_path, open_mode) as out_f:
                         while True:
                             chunk = resp.read(64 * 1024)
                             if not chunk:
                                 break
                             out_f.write(chunk)
-                            dl_bytes += len(chunk)
+                            n_b = len(chunk)
+                            dl_bytes += n_b
+                            got_this_pass += n_b
                             last_active = time.monotonic()
                             now = time.monotonic()
                             if now - last_hb >= 1.5:
@@ -3560,26 +3584,42 @@ def download_direct_with_aria2_or_curl(
                                     "speed_text": speed_text,
                                     "phase_detail": "Downloading"
                                 })
-                            if time.monotonic() - last_active > 25:
+                            if time.monotonic() - last_active > 45:
                                 raise TimeoutError("Stall watchdog triggered in streaming download")
-                    if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
-                        actual_sz = target_path.stat().st_size
-                        if tot_len >= 5 * 1024 * 1024 and actual_sz < int(tot_len * 0.95):
-                            _clear_job_dir(job_dir)
-                            return False
-                        return True
+
+                    if tot_len > 0 and dl_bytes >= tot_len:
+                        break
+                    if tot_len == 0 and got_this_pass > 50 * 1024:
+                        break
+                    if got_this_pass > 0 and u_attempt < 4:
+                        time.sleep(2.0)
+                        continue
+                    break
         except urllib.error.HTTPError as he:
             if he.code == 429 and root_host:
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
-            if u_attempt == 0 and he.code in (403, 410, 429, 503):
+            if he.code == 416 and tot_len > 0 and dl_bytes >= tot_len:
+                break
+            if u_attempt < 3 and he.code in (403, 410, 429, 503):
                 if he.code in (429, 503):
-                    time.sleep(10)
+                    time.sleep(8)
                 _try_re_resolve()
                 continue
             break
         except Exception:
+            if dl_bytes > 0 and u_attempt < 4:
+                time.sleep(2.0)
+                continue
             break
 
+    if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
+        actual_sz = target_path.stat().st_size
+        if tot_len >= 5 * 1024 * 1024 and actual_sz < int(tot_len * 0.95):
+            _clear_job_dir(job_dir)
+            return False
+        return True
+
+    _clear_job_dir(job_dir)
     return False
 
 
@@ -3880,11 +3920,17 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
 
             # Step 4: Strict Lane Separation - NEVER fall through to generic yt-dlp on cyberlocker item pages!
             if not success:
-                raise RuntimeError("Could not resolve downloadable media from host page")
+                cyber_err = "Could not resolve downloadable media from host page"
+                if _try_handoff_to_alt_runner(job_id, cyber_err):
+                    return
+                raise RuntimeError(cyber_err)
 
         elif plugin == "gallery-dl":
             gallery_dl_bin = shutil.which("gallery-dl") or str(pathlib.Path(sys.executable).parent / "gallery-dl")
-            g_cmd = [gallery_dl_bin, "-d", job_dir, raw_url]
+            g_cmd = [gallery_dl_bin, "--retries", "5", "-d", job_dir]
+            if user_agent:
+                g_cmd.extend(["-o", f"extractor.user-agent={user_agent}"])
+            g_cmd.append(raw_url)
             ret, primary_stderr = run_process_with_heartbeat(
                 g_cmd, job_id, "Downloading via gallery-dl...",
                 timeout_sec=900.0, watch_dir=job_dir
@@ -4373,16 +4419,8 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     rejection_reasons.append(f"{f.name}: {reason}")
             err_msg = format_concise_error(completeness_err, primary_stderr, fallback_stderr, rejection_reasons)
             # Universal 1-time handoff to non-Azure bare-metal alt runner (macos-15) on Azure CDN/IP blocks across ALL sites
-            if _should_handoff_to_alt_runner(err_msg):
-                try:
-                    h_res = call_api(f"/internal/handoff_alt_runner/{job_id}", {})
-                    if h_res and h_res.get("ok"):
-                        log_state(job_id, "handed_off_alt_runner")
-                        return
-                except ControlAbort:
-                    raise
-                except Exception:
-                    pass
+            if _try_handoff_to_alt_runner(job_id, err_msg):
+                return
             raise RuntimeError(err_msg)
 
         target_file = max(downloaded_files, key=lambda f: f.stat().st_size)
@@ -4606,11 +4644,35 @@ def _should_handoff_to_alt_runner(err_text: str) -> bool:
         "errorcode=2",
         "errorcode=6",
         "failed to connect",
+        "connection reset",
+        "eof occurred",
+        "handshake",
+        "ssl",
         "relay http 502",
         "http error 403",
+        "http error 429",
+        "too many requests",
+        "http error 503",
+        "service unavailable",
         "unable to extract hash",
         "authorization failed",
+        "could not resolve downloadable media",
     ))
+
+
+def _try_handoff_to_alt_runner(job_id: str, err_msg: str) -> bool:
+    if not _should_handoff_to_alt_runner(err_msg):
+        return False
+    try:
+        h_res = call_api(f"/internal/handoff_alt_runner/{job_id}", {})
+        if h_res and h_res.get("ok"):
+            log_state(job_id, "handed_off_alt_runner")
+            return True
+    except ControlAbort:
+        raise
+    except Exception:
+        pass
+    return False
 
 
 def main():
