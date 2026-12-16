@@ -1,0 +1,86 @@
+name: Media Sync (Alt Runner)
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job Identifier'
+        required: true
+        type: string
+
+jobs:
+  sync:
+    runs-on: macos-15
+    timeout-minutes: 42
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Ensure ffmpeg, aria2, and 7z
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set +x
+          NEED_BREW=""
+          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || NEED_BREW="$NEED_BREW ffmpeg"
+          command -v aria2c >/dev/null 2>&1 || NEED_BREW="$NEED_BREW aria2"
+          command -v 7z >/dev/null 2>&1 || command -v 7za >/dev/null 2>&1 || NEED_BREW="$NEED_BREW p7zip"
+          if [ -n "$NEED_BREW" ]; then
+            brew install -q $NEED_BREW || true
+          fi
+
+      - name: Compute Weekly Cache Key
+        id: meta
+        run: echo "week=$(date +%Y-W%V)" >> $GITHUB_OUTPUT
+
+      - name: Cache Virtualenv
+        uses: actions/cache@v4
+        id: venv-cache
+        with:
+          path: ~/.cache/drivegrab-venv
+          key: dg-venv-macos15-${{ steps.meta.outputs.week }}-v64
+
+      - name: Install Dependencies
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          set +x
+          python -m venv ~/.cache/drivegrab-venv
+          ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
+          ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+
+      - name: Verify Cached Virtualenv
+        run: |
+          set +x
+          if ! ~/.cache/drivegrab-venv/bin/python -c "import yt_dlp, curl_cffi, playwright" 2>/dev/null; then
+            rm -rf ~/.cache/drivegrab-venv
+            python -m venv ~/.cache/drivegrab-venv
+            ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
+            ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+          fi
+
+      - name: Execute Silent Media Sync (Alt Non-Azure Runner)
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          API_SECRET: ${{ secrets.API_SECRET }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          PLAYWRIGHT_CHROME_PATH: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          ALT_RUNNER: '1'
+        run: |
+          set +x
+          ~/.cache/drivegrab-venv/bin/python scripts/gh_worker.py
+
+      - name: Cleanup
+        if: always()
+        run: |
+          set +x
+          rm -rf /tmp/drivegrab /tmp/dg_* || true

@@ -2119,10 +2119,11 @@ def download_eporner_via_edge_relay(
         "phase_detail": "CDN blocked on Azure — routing via Edge relay..."
     })
 
+    edge_regions = ("eu-west-3", "eu-central-1", "eu-west-1", "")
     for _attempt in range(max_attempts):
         if total_bytes > 0 and downloaded >= total_bytes:
             break
-        if consecutive_connect_fails >= 6:
+        if consecutive_connect_fails >= 3:
             break
 
         payload: Dict[str, Any] = {
@@ -2132,14 +2133,19 @@ def download_eporner_via_edge_relay(
         if downloaded > 0:
             payload["range"] = f"bytes={downloaded}-"
 
+        req_headers = {
+            "X-API-Key": API_SECRET,
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        }
+        reg = edge_regions[_attempt % len(edge_regions)]
+        if reg and not os.environ.get("EPORNER_RELAY_URL", "").strip():
+            req_headers["x-region"] = reg
+
         req = urllib.request.Request(
             relay_url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "X-API-Key": API_SECRET,
-                "Content-Type": "application/json",
-                "User-Agent": "Mozilla/5.0",
-            },
+            headers=req_headers,
             method="POST",
         )
         try:
@@ -4366,6 +4372,17 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                 if not ok:
                     rejection_reasons.append(f"{f.name}: {reason}")
             err_msg = format_concise_error(completeness_err, primary_stderr, fallback_stderr, rejection_reasons)
+            # Universal 1-time handoff to non-Azure bare-metal alt runner (macos-15) on Azure CDN/IP blocks across ALL sites
+            if _should_handoff_to_alt_runner(err_msg):
+                try:
+                    h_res = call_api(f"/internal/handoff_alt_runner/{job_id}", {})
+                    if h_res and h_res.get("ok"):
+                        log_state(job_id, "handed_off_alt_runner")
+                        return
+                except ControlAbort:
+                    raise
+                except Exception:
+                    pass
             raise RuntimeError(err_msg)
 
         target_file = max(downloaded_files, key=lambda f: f.stat().st_size)
@@ -4576,6 +4593,26 @@ def _is_ip_block_failure(err_text: str) -> bool:
     ))
 
 
+def _should_handoff_to_alt_runner(err_text: str) -> bool:
+    if os.environ.get("ALT_RUNNER", "").strip() == "1":
+        return False
+    if not err_text:
+        return False
+    low = err_text.lower()
+    return any(tok in low for tok in (
+        "timed out",
+        "timeout",
+        "curl: (28)",
+        "errorcode=2",
+        "errorcode=6",
+        "failed to connect",
+        "relay http 502",
+        "http error 403",
+        "unable to extract hash",
+        "authorization failed",
+    ))
+
+
 def main():
     if not JOB_ID or not WORKER_URL or not API_SECRET:
         sys.stderr.write("Missing mandatory environment variables\n")
@@ -4629,7 +4666,9 @@ def main():
             abort_active_resources()
 
         # Continuous Multi-Queue Chaining + remainder-of-minute Warm-Tail
-        while True:
+        # Alt runner (macos-15) only handles its handed-off job and exits so regular jobs stay on fast ubuntu-24.04
+        is_alt_runner = os.environ.get("ALT_RUNNER", "").strip() == "1"
+        while not is_alt_runner:
             elapsed = time.monotonic() - RUNNER_START_TIME
             if elapsed >= 2280:  # 38 minutes max runner runtime
                 break
