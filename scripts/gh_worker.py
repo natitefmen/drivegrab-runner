@@ -1193,7 +1193,21 @@ def _is_zero_byte_connect_timeout(stderr_text: str, dl_stats: Dict[str, Any], jo
     if not stderr_text:
         return False
     low = stderr_text.lower()
-    if not any(tok in low for tok in ("connection timed out", "connect timeout", "curl: (28)", "failed to connect", "timed out")):
+    if not any(
+        tok in low
+        for tok in (
+            "connection timed out",
+            "connect timeout",
+            "curl: (28)",
+            "failed to connect",
+            "timed out",
+            "timeout.",
+            "errorcode=2",
+            "errorcode=6",
+            "errorcode=19",
+            "download aborted",
+        )
+    ):
         return False
     if dl_stats.get("max_exact_total_bytes", 0) > 0:
         return False
@@ -2061,6 +2075,164 @@ def resolve_eporner_streams(
                 "cookies": x_ck or ck_str,
             }
     return None
+
+
+def _resolve_host_ip_safe(host: str) -> str:
+    if not host:
+        return ""
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return ""
+
+
+def download_eporner_via_edge_relay(
+    video_id: str,
+    job_dir: str,
+    preferred_name: str,
+    job_id: str,
+    target_height: int = 1080,
+) -> Tuple[bool, str]:
+    """Fallback-only resumable streaming relay for Azure-blackholed Eporner storage nodes."""
+    relay_url = os.environ.get("EPORNER_RELAY_URL", "").strip() or (f"{WORKER_URL}/internal/eporner_stream" if WORKER_URL else "")
+    if not relay_url or not video_id or not API_SECRET:
+        return False, "Edge relay not configured"
+
+    sanitized_pref = sanitize_filename(preferred_name or f"eporner_{video_id}")
+    if not sanitized_pref.lower().endswith(".mp4"):
+        sanitized_pref = f"{_strip_media_ext(sanitized_pref) or f'eporner_{video_id}'}.mp4"
+    target_path = pathlib.Path(job_dir) / sanitized_pref
+    _clear_job_dir(job_dir)
+
+    downloaded = 0
+    total_bytes = 0
+    max_attempts = 18
+    consecutive_connect_fails = 0
+    last_err = ""
+
+    log_state(job_id, "eporner_edge_relay")
+    call_api(f"/internal/update/{job_id}", {
+        "progress": 0.0,
+        "downloaded_bytes": 0,
+        "total_bytes": 0,
+        "speed_text": "",
+        "phase_detail": "CDN blocked on Azure — routing via Edge relay..."
+    })
+
+    for _attempt in range(max_attempts):
+        if total_bytes > 0 and downloaded >= total_bytes:
+            break
+        if consecutive_connect_fails >= 6:
+            break
+
+        payload: Dict[str, Any] = {
+            "video_id": video_id,
+            "target_height": target_height,
+        }
+        if downloaded > 0:
+            payload["range"] = f"bytes={downloaded}-"
+
+        req = urllib.request.Request(
+            relay_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "X-API-Key": API_SECRET,
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                if resp.status not in (200, 206):
+                    last_err = f"Relay HTTP {resp.status}"
+                    consecutive_connect_fails += 1
+                    time.sleep(1.0)
+                    continue
+
+                hdr_tot = resp.headers.get("X-DG-Total-Bytes") or ""
+                if hdr_tot.isdigit() and int(hdr_tot) > 0:
+                    total_bytes = int(hdr_tot)
+                elif total_bytes == 0:
+                    cl = resp.headers.get("Content-Length") or ""
+                    if cl.isdigit() and int(cl) > 0:
+                        total_bytes = int(cl) + downloaded
+
+                if downloaded > 0 and resp.status == 200:
+                    downloaded = 0
+                    mode = "wb"
+                else:
+                    mode = "ab" if downloaded > 0 else "wb"
+
+                consecutive_connect_fails = 0
+                pass_start = time.monotonic()
+                last_hb = pass_start
+                last_hb_bytes = downloaded
+                got_bytes_this_pass = 0
+
+                with open(target_path, mode) as out_f:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        n_b = len(chunk)
+                        downloaded += n_b
+                        got_bytes_this_pass += n_b
+                        now = time.monotonic()
+                        if now - last_hb >= 1.5:
+                            elapsed = max(0.001, now - last_hb)
+                            speed_bps = (downloaded - last_hb_bytes) / elapsed
+                            speed_text = (
+                                f"{speed_bps / (1024 * 1024):.1f} MB/s"
+                                if speed_bps >= 1024 * 1024
+                                else f"{speed_bps / 1024:.0f} KB/s"
+                            )
+                            last_hb = now
+                            last_hb_bytes = downloaded
+                            dl_pct = (downloaded / total_bytes * 100.0) if total_bytes > 0 else 0.0
+                            call_api(f"/internal/update/{job_id}", {
+                                "progress": min(99.0, max(0.0, dl_pct)),
+                                "downloaded_bytes": downloaded,
+                                "total_bytes": total_bytes,
+                                "speed_text": speed_text,
+                                "phase_detail": "Downloading via Edge relay..."
+                            })
+                        if (now - pass_start) >= 110.0 and total_bytes > 0 and downloaded < total_bytes:
+                            break
+
+                if total_bytes > 0 and downloaded >= total_bytes:
+                    break
+                if total_bytes == 0 and got_bytes_this_pass > 50 * 1024:
+                    break
+                if got_bytes_this_pass == 0:
+                    consecutive_connect_fails += 1
+                    time.sleep(1.0)
+        except ControlAbort:
+            raise
+        except urllib.error.HTTPError as he:
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore")[:200]
+            except Exception:
+                err_body = ""
+            last_err = f"Relay HTTP {he.code}: {err_body}"
+            consecutive_connect_fails += 1
+            time.sleep(1.0)
+        except Exception as exc:
+            last_err = f"Relay error: {exc}"
+            if downloaded == 0:
+                consecutive_connect_fails += 1
+            time.sleep(1.0)
+
+    if target_path.is_file() and target_path.stat().st_size > 50 * 1024:
+        actual_sz = target_path.stat().st_size
+        if total_bytes >= 5 * 1024 * 1024 and actual_sz < int(total_bytes * 0.95):
+            _clear_job_dir(job_dir)
+            return False, f"Edge relay incomplete ({format_size(actual_sz)} of {format_size(total_bytes)})"
+        return True, ""
+
+    _clear_job_dir(job_dir)
+    return False, last_err or "Edge relay download failed"
 
 
 def format_concise_error(
@@ -3773,9 +3945,84 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
             primary_ua = None if is_eporner_page else user_agent
             primary_ref = None if is_eporner_page else referer
             primary_cookies = clean_cookies if is_crawled_item else cookies
+            skip_playwright_on_blackhole = False
 
-            if not success:
-                success, primary_stderr, c_err_primary = _run_ytdlp_with_speed_ladder(
+            # Native-first HTTPS Eporner /xhr/video/ resolver (skips yt-dlp EpornerIE hash failures on Azure!)
+            ep_direct_timed_out = False
+            ep_vid_for_relay = _extract_eporner_video_id(raw_url) or _extract_eporner_video_id(page_url or "")
+            if not success and is_eporner_page and ep_vid_for_relay:
+                log_state(job_id, "eporner_xhr_primary")
+                call_api(f"/internal/update/{job_id}", {
+                    "phase_detail": "Resolving Eporner H.264 stream..."
+                })
+                ep_res = resolve_eporner_streams(
+                    raw_url,
+                    cookies=clean_cookies,
+                    user_agent=user_agent,
+                    target_height=effective_target_height,
+                )
+                if ep_res and ep_res.get("urls"):
+                    failed_ep_hosts: set = set()
+                    failed_ep_ips: set = set()
+                    for cand_u in ep_res["urls"][:3]:
+                        c_host = (urllib.parse.urlparse(cand_u).hostname or "").lower()
+                        c_ip = _resolve_host_ip_safe(c_host)
+                        if (c_host and c_host in failed_ep_hosts) or (c_ip and c_ip in failed_ep_ips):
+                            continue
+                        _clear_job_dir(job_dir)
+                        is_hls_cand = ".m3u8" in cand_u.lower()
+                        call_api(f"/internal/update/{job_id}", {
+                            "progress": 0.0,
+                            "downloaded_bytes": 0,
+                            "total_bytes": 0,
+                            "speed_text": "",
+                            "phase_detail": "Downloading via Eporner HLS mirror..." if is_hls_cand else "Downloading Eporner H.264 stream..."
+                        })
+                        ok_ep, err_ep, c_err_ep = _run_ytdlp_with_speed_ladder(
+                            cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=effective_target_height,
+                            user_agent=None,
+                            referer=ep_res["referer"],
+                            cookies=(ep_res.get("cookies") or None),
+                            impersonate="chrome",
+                            timeout_sec=900.0,
+                            initial_phase_detail="Downloading via Eporner HLS mirror..." if is_hls_cand else "Downloading Eporner H.264 stream...",
+                            expected_size_bytes=0,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_ep:
+                            success = True
+                            break
+                        if err_ep:
+                            primary_stderr = err_ep if not primary_stderr else f"{primary_stderr}\n{err_ep}"
+                        if c_err_ep and not completeness_err:
+                            completeness_err = c_err_ep
+                        if _is_zero_byte_connect_timeout(err_ep or "", {}, job_dir):
+                            ep_direct_timed_out = True
+                            if c_host:
+                                failed_ep_hosts.add(c_host)
+                            if c_ip:
+                                failed_ep_ips.add(c_ip)
+
+                    # If direct Azure -> Eporner CDN timed out at 0 bytes, route via Edge streaming relay!
+                    if not success and ep_direct_timed_out:
+                        skip_playwright_on_blackhole = True
+                        ok_rel, err_rel = download_eporner_via_edge_relay(
+                            ep_vid_for_relay,
+                            job_dir,
+                            safe_name,
+                            job_id,
+                            target_height=effective_target_height,
+                        )
+                        if ok_rel:
+                            success = True
+                        elif err_rel:
+                            fallback_stderr += f"\n{err_rel}"
+
+            if not success and not (is_eporner_page and ep_direct_timed_out):
+                success, yt_err, c_err_primary = _run_ytdlp_with_speed_ladder(
                     raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
                     target_height=target_height, user_agent=primary_ua, referer=primary_ref, cookies=primary_cookies,
                     impersonate=primary_impersonate,
@@ -3785,13 +4032,16 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     enforce_expected_size=(not raw_is_manifest),
                     root_host=root_host
                 )
+                if yt_err:
+                    primary_stderr = yt_err if not primary_stderr else f"{primary_stderr}\n{yt_err}"
                 if c_err_primary:
                     completeness_err = c_err_primary
 
-            # Native HTTPS Eporner /xhr/video/ resolver (with /embed/ fallback + vid-s* -> dash-s* HLS mirror failover)
-            if not success and ("eporner.com" in root_host or "eporner.com" in (page_url or "").lower()):
+            # Fallback HTTPS Eporner /xhr/video/ + Edge relay for non-watch Eporner URLs (e.g. sniffed CDN timeouts)
+            if not success and not is_eporner_page and ("eporner.com" in root_host or "eporner.com" in (page_url or "").lower()):
                 ep_source_url = raw_url if _extract_eporner_video_id(raw_url) else (page_url or "")
-                if ep_source_url and _extract_eporner_video_id(ep_source_url):
+                ep_vid_fb = _extract_eporner_video_id(ep_source_url)
+                if ep_source_url and ep_vid_fb:
                     log_state(job_id, "eporner_xhr_fallback")
                     call_api(f"/internal/update/{job_id}", {
                         "progress": 0.0,
@@ -3806,15 +4056,21 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         user_agent=user_agent,
                         target_height=effective_target_height,
                     )
+                    fb_timed_out = _is_zero_byte_connect_timeout(primary_stderr or "", {}, job_dir)
                     if ep_res and ep_res.get("urls"):
                         failed_ep_hosts = set()
-                        # If primary already timed out on a specific vid-s* host, skip straight to alternate host (e.g. dash-s* HLS)
+                        failed_ep_ips = set()
                         m_dead_h = re.search(r"host='([^']+eporner\.com)'", primary_stderr or "", re.IGNORECASE)
-                        if m_dead_h and "timed out" in (primary_stderr or "").lower():
-                            failed_ep_hosts.add(m_dead_h.group(1).lower())
+                        if m_dead_h and fb_timed_out:
+                            dh = m_dead_h.group(1).lower()
+                            failed_ep_hosts.add(dh)
+                            dip = _resolve_host_ip_safe(dh)
+                            if dip:
+                                failed_ep_ips.add(dip)
                         for cand_u in ep_res["urls"][:3]:
                             c_host = (urllib.parse.urlparse(cand_u).hostname or "").lower()
-                            if c_host and c_host in failed_ep_hosts:
+                            c_ip = _resolve_host_ip_safe(c_host)
+                            if (c_host and c_host in failed_ep_hosts) or (c_ip and c_ip in failed_ep_ips):
                                 continue
                             _clear_job_dir(job_dir)
                             is_hls_cand = ".m3u8" in cand_u.lower()
@@ -3846,11 +4102,29 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                                 fallback_stderr += f"\n{err_ep}"
                             if c_err_ep and not completeness_err:
                                 completeness_err = c_err_ep
-                            if c_host and "timed out" in (err_ep or "").lower():
-                                failed_ep_hosts.add(c_host)
+                            if _is_zero_byte_connect_timeout(err_ep or "", {}, job_dir):
+                                fb_timed_out = True
+                                if c_host:
+                                    failed_ep_hosts.add(c_host)
+                                if c_ip:
+                                    failed_ep_ips.add(c_ip)
+
+                    if not success and fb_timed_out:
+                        skip_playwright_on_blackhole = True
+                        ok_rel, err_rel = download_eporner_via_edge_relay(
+                            ep_vid_fb,
+                            job_dir,
+                            safe_name,
+                            job_id,
+                            target_height=effective_target_height,
+                        )
+                        if ok_rel:
+                            success = True
+                        elif err_rel:
+                            fallback_stderr += f"\n{err_rel}"
 
             # Fallback handling for crawled item vs sniffed CDN
-            if not success:
+            if not success and not skip_playwright_on_blackhole:
                 if is_crawled_item:
                     if not primary_impersonate:
                         _clear_job_dir(job_dir)
@@ -4012,7 +4286,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                             break
 
             # Playwright fallback if still not succeeded
-            if not success:
+            if not success and not skip_playwright_on_blackhole:
                 _clear_job_dir(job_dir)
                 log_state(job_id, "resolving_stream")
                 call_api(f"/internal/update/{job_id}", {
