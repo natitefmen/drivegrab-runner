@@ -939,25 +939,19 @@ def build_ytdlp_cmd(
     impersonate: Optional[str] = None,
     aria2_conns: int = 16,
     allow_unsafe_ext: bool = False,
+    retries_override: Optional[int] = None,
+    socket_timeout_override: Optional[int] = None,
 ) -> List[str]:
-    format_spec = f"bv*[height<={target_height}][ext=mp4]+ba[ext=m4a]/b[height<={target_height}][ext=mp4]/bv*[height<={target_height}]+ba/b[height<={target_height}]/best"
-    cmd = [
-        sys.executable, "-m", "yt_dlp",
-        "-f", format_spec,
-        "--no-playlist",
-        "--socket-timeout", "25",
-        "--force-ipv4",
-        "--abort-on-unavailable-fragments",
-        "--concurrent-fragments", "32",
-        "--fragment-retries", "15",
-        "--retries", "15",
-        "--newline",
-        "--progress-template", "download:DG_PROG|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress._speed_str)s",
-        "--merge-output-format", "mp4",
-        "-P", job_dir,
-        "-o", out_tmpl,
-    ]
-
+    non_av1 = "[vcodec!*=?av01][vcodec!*=?av1][format_id!*=av1]"
+    format_spec = (
+        f"bv*[height<={target_height}][ext=mp4]{non_av1}+ba[ext=m4a]/"
+        f"b[height<={target_height}][ext=mp4]{non_av1}/"
+        f"bv*[height<={target_height}]{non_av1}+ba/"
+        f"b[height<={target_height}]{non_av1}/"
+        f"bv*[height<={target_height}][ext=mp4]+ba[ext=m4a]/"
+        f"b[height<={target_height}][ext=mp4]/"
+        f"bv*[height<={target_height}]+ba/b[height<={target_height}]/best"
+    )
     parsed_path = (urllib.parse.urlparse(target_url).path or "").lower()
     url_low = target_url.lower()
     is_manifest = parsed_path.endswith((".m3u8", ".m3u", ".mpd"))
@@ -968,6 +962,25 @@ def build_ytdlp_cmd(
         or "once=1" in url_low
     )
 
+    sock_to = str(socket_timeout_override or 20)
+    retries_val = str(retries_override if retries_override is not None else (12 if is_manifest else 6))
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "-f", format_spec,
+        "--no-playlist",
+        "--socket-timeout", sock_to,
+        "--force-ipv4",
+        "--abort-on-unavailable-fragments",
+        "--concurrent-fragments", "32",
+        "--fragment-retries", "15",
+        "--retries", retries_val,
+        "--newline",
+        "--progress-template", "download:DG_PROG|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress._speed_str)s",
+        "--merge-output-format", "mp4",
+        "-P", job_dir,
+        "-o", out_tmpl,
+    ]
+
     if use_aria2 and aria2_conns > 1 and not is_manifest and not is_single_use_php and shutil.which("aria2c"):
         conns = str(max(2, min(16, int(aria2_conns))))
         max_tries, retry_wait = ("3", "1") if int(aria2_conns) >= 8 else ("5", "2")
@@ -976,7 +989,7 @@ def build_ytdlp_cmd(
             "--downloader", "https:aria2c",
             "--downloader-args", (
                 f"aria2c:-x {conns} -s {conns} -k 1M --disk-cache=64M "
-                f"--disable-ipv6=true --file-allocation=none --connect-timeout=20 --timeout=30 "
+                f"--disable-ipv6=true --file-allocation=none --connect-timeout=15 --timeout=25 "
                 f"--max-tries={max_tries} --retry-wait={retry_wait} "
                 f"--show-console-readout=true --summary-interval=1"
             )
@@ -987,7 +1000,7 @@ def build_ytdlp_cmd(
     else:
         if user_agent:
             cmd.extend(["--user-agent", user_agent])
-        cmd.extend(["--add-header", "Accept-Language:en-US,en;q=0.9"])
+    cmd.extend(["--add-header", "Accept-Language:en-US,en;q=0.9"])
 
     if referer:
         cmd.extend(["--add-header", f"Referer:{referer}"])
@@ -1170,8 +1183,27 @@ def _is_non_downloader_ytdlp_error(stderr_text: str) -> bool:
         "HTTP Error 404:",
         "HTTP Error 410:",
         "Unable to extract",
+        "Authorization failed",
+        "Eporner said:",
     )
     return any(m in stderr_text for m in markers)
+
+
+def _is_zero_byte_connect_timeout(stderr_text: str, dl_stats: Dict[str, Any], job_dir: str) -> bool:
+    if not stderr_text:
+        return False
+    low = stderr_text.lower()
+    if not any(tok in low for tok in ("connection timed out", "connect timeout", "curl: (28)", "failed to connect", "timed out")):
+        return False
+    if dl_stats.get("max_exact_total_bytes", 0) > 0:
+        return False
+    try:
+        for f in pathlib.Path(job_dir).rglob("*"):
+            if f.is_file() and f.stat().st_size > 50 * 1024:
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def _should_retry_unsafe_ext(stderr_text: str) -> bool:
@@ -1355,7 +1387,10 @@ def _run_ytdlp_with_speed_ladder(
 
     # Tier 2: Step down 8 -> 4 -> 1 only when aria2c ran and yt-dlp did not fail before download
     if ret != 0 and used_downloader and not _is_non_downloader_ytdlp_error(stderr):
+        fast_connect_fail = _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir)
         step_tiers = (
+            (1, False, "retry_single_connection", "CDN timed out — trying standard connection...", "Downloading via yt-dlp (standard connection)..."),
+        ) if fast_connect_fail else (
             (8, True, "retry_8_connections", "Retrying with 8 connections...", "Downloading via yt-dlp (8 connections)..."),
             (4, True, "retry_4_connections", "Retrying with 4 connections...", "Downloading via yt-dlp (4 connections)..."),
             (1, False, "retry_single_connection", "Retrying with standard connection...", "Downloading via yt-dlp (standard connection)..."),
@@ -1380,7 +1415,9 @@ def _run_ytdlp_with_speed_ladder(
             })
             cmd = build_ytdlp_cmd(
                 target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-                use_aria2=use_a2, impersonate=impersonate, aria2_conns=conns
+                use_aria2=use_a2, impersonate=impersonate, aria2_conns=conns,
+                retries_override=(3 if fast_connect_fail else None),
+                socket_timeout_override=(15 if fast_connect_fail else None),
             )
             dl_stats = {}
             ret, stderr = run_process_with_heartbeat(
@@ -1391,6 +1428,8 @@ def _run_ytdlp_with_speed_ladder(
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret == 0:
                 return _verify_or_retry_single(cmd, stderr, dl_stats)
+            if _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir):
+                break
 
     # Tier 3: Retry once with allow-unsafe-ext only for clean alphanumeric unusual extensions
     if ret != 0 and _should_retry_unsafe_ext(stderr) and "--compat-options" not in cmd:
@@ -1581,7 +1620,7 @@ def extract_media_urls_from_html(
     ):
         raw_items.append((m.group(1), ""))
 
-    # 3b. Direct download anchors (/dload/, /get_file/, /get_video/) including relative hrefs (e.g. eporner)
+    # 3b. Direct download anchors (/dload/, /get_file/, /get_video/) including relative hrefs
     for m in re.finditer(
         r'''<a\b[^>]+href\s*=\s*["']([^"'<>\s]*(?:/dload/|/get_file/|/get_video/)[^"'<>\s]*)["']''',
         clean_html,
@@ -1611,6 +1650,9 @@ def extract_media_urls_from_html(
             continue
         host_low = (p.hostname or "").lower()
         if not host_low or any(ad in host_low for ad in ad_hosts):
+            continue
+        # Eporner /dload/ links redirect 302 -> /login/ without an account; use native HTTPS /xhr/video/ instead
+        if "eporner.com" in host_low and "/dload/" in (p.path or "").lower():
             continue
         pq_low = f"{p.path or ''}?{p.query or ''}".lower()
         if any(jt in pq_low for jt in junk_tokens):
@@ -1824,6 +1866,201 @@ def resolve_media_from_page_http(
         "referer": final_url,
         "cookies": merged_cookies,
     }
+
+
+def _extract_eporner_video_id(url: str) -> str:
+    if not url:
+        return ""
+    m = re.search(r'eporner\.com/(?:(?:hd-porn|embed|dload)/|video-)([A-Za-z0-9]+)', url, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def _eporner_calc_hash(hex_hash: str) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out_parts: List[str] = []
+    for i in range(0, 32, 8):
+        n = int(hex_hash[i:i + 8], 16)
+        buf = ""
+        while n:
+            n, r = divmod(n, 36)
+            buf = chars[r] + buf
+        out_parts.append(buf or "0")
+    return "".join(out_parts)
+
+
+def _extract_eporner_xhr_candidates(
+    xhr_data: Dict[str, Any],
+    target_height: int = 1080
+) -> List[str]:
+    if not isinstance(xhr_data, dict) or xhr_data.get("available") is False:
+        return []
+    sources = xhr_data.get("sources")
+    if not isinstance(sources, dict):
+        return []
+    eff_target = target_height if (target_height and target_height > 0) else 1080
+
+    mp4_ranked: List[Tuple[int, int, str]] = []
+    hls_urls: List[str] = []
+
+    mp4_dict = sources.get("mp4")
+    if isinstance(mp4_dict, dict):
+        for label, fdict in mp4_dict.items():
+            if not isinstance(fdict, dict):
+                continue
+            src = (fdict.get("src") or "").strip()
+            if not src.startswith(("http://", "https://")) or not is_ssrf_safe_url(src):
+                continue
+            h_lbl, fps_lbl = _infer_media_height_and_fps(str(label))
+            h_url, fps_url = _infer_media_height_and_fps(src)
+            h = h_lbl if h_lbl > 0 else h_url
+            fps = max(fps_lbl, fps_url)
+            mp4_ranked.append((h, fps, src))
+
+    hls_dict = sources.get("hls")
+    if isinstance(hls_dict, dict):
+        for _label, fdict in hls_dict.items():
+            if not isinstance(fdict, dict):
+                continue
+            src = (fdict.get("src") or "").strip()
+            if src.startswith(("http://", "https://")) and is_ssrf_safe_url(src) and src not in hls_urls:
+                hls_urls.append(src)
+
+    mp4_ranked.sort(key=lambda item: _rank_media_candidate_key(item[0], item[2], eff_target, item[1]))
+    mp4_urls = [u for _h, _fps, u in mp4_ranked]
+
+    # Interleave host-diverse candidates: [best_H264_MP4 (vid-s*), HLS_master (dash-s*), backup_MP4]
+    ordered: List[str] = []
+    if mp4_urls:
+        ordered.append(mp4_urls[0])
+    for hu in hls_urls:
+        if hu not in ordered:
+            ordered.append(hu)
+    for mu in mp4_urls[1:3]:
+        if mu not in ordered:
+            ordered.append(mu)
+    return ordered
+
+
+def resolve_eporner_streams(
+    target_url: str,
+    cookies: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    target_height: int = 1080,
+) -> Optional[Dict[str, Any]]:
+    vid = _extract_eporner_video_id(target_url)
+    if not vid:
+        return None
+
+    try:
+        parsed_t = urllib.parse.urlparse(target_url)
+        host = (parsed_t.hostname or "www.eporner.com").lower()
+        if not host.endswith("eporner.com") or host.startswith(("vid-", "dash-")):
+            host = "www.eporner.com"
+    except Exception:
+        host = "www.eporner.com"
+
+    watch_url = target_url if ("/video-" in target_url or "/hd-porn/" in target_url) else f"https://{host}/video-{vid}/"
+    embed_url = f"https://{host}/embed/{vid}/"
+    page_candidates = [watch_url]
+    if embed_url != watch_url:
+        page_candidates.append(embed_url)
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    def _http_get_with_cookies(req_url: str, ref: Optional[str], cookie_hdr: Optional[str]) -> Tuple[int, str, str, str]:
+        hdrs: Dict[str, str] = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if ref:
+            hdrs["Referer"] = ref
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
+        try:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            resp = cffi_requests.get(
+                req_url,
+                headers=hdrs,
+                impersonate="chrome",
+                timeout=18,
+                allow_redirects=True,
+            )
+            f_url = str(getattr(resp, "url", None) or req_url)
+            if not is_ssrf_safe_url(f_url):
+                return (0, "", "", "")
+            jar: Dict[str, str] = {}
+            if cookie_hdr:
+                for part in cookie_hdr.split(";"):
+                    if "=" in part:
+                        k, v = part.strip().split("=", 1)
+                        if k.strip():
+                            jar[k.strip()] = v.strip()
+            if getattr(resp, "cookies", None):
+                for ck_k, ck_v in resp.cookies.items():
+                    if ck_k:
+                        jar[str(ck_k)] = str(ck_v)
+            merged_ck = "; ".join(f"{k}={v}" for k, v in jar.items())
+            return (int(resp.status_code or 0), f_url, resp.text or "", merged_ck)
+        except Exception:
+            pass
+
+        hdrs["User-Agent"] = ua
+        try:
+            req = urllib.request.Request(req_url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                f_url = resp.geturl() or req_url
+                if not is_ssrf_safe_url(f_url):
+                    return (0, "", "", "")
+                jar = {}
+                if cookie_hdr:
+                    for part in cookie_hdr.split(";"):
+                        if "=" in part:
+                            k, v = part.strip().split("=", 1)
+                            if k.strip():
+                                jar[k.strip()] = v.strip()
+                for sc in (resp.headers.get_all("Set-Cookie") or []):
+                    kv = sc.split(";", 1)[0]
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        if k.strip():
+                            jar[k.strip()] = v.strip()
+                merged_ck = "; ".join(f"{k}={v}" for k, v in jar.items())
+                text_out = resp.read(1024 * 1024).decode("utf-8", errors="replace")
+                return (int(resp.status or 200), f_url, text_out, merged_ck)
+        except Exception:
+            return (0, "", "", "")
+
+    for page_u in page_candidates:
+        st, final_u, body, ck_str = _http_get_with_cookies(page_u, None, None)
+        if st != 200 or not body:
+            continue
+        m_hash = re.search(r'hash\s*[:=]\s*["\']([0-9a-f]{32})["\']', body, re.IGNORECASE)
+        if not m_hash:
+            continue
+        m_vid = re.search(r'vid\s*[:=]\s*["\']([A-Za-z0-9]+)["\']', body, re.IGNORECASE)
+        actual_vid = m_vid.group(1) if m_vid else vid
+        xhr_hash = _eporner_calc_hash(m_hash.group(1))
+        domain_host = (urllib.parse.urlparse(final_u).hostname or host).lower()
+        is_emb = "true" if "/embed/" in final_u.lower() else "false"
+        xhr_url = (
+            f"https://{domain_host}/xhr/video/{actual_vid}"
+            f"?hash={xhr_hash}&domain={domain_host}&fallback=false&embed={is_emb}&supportedFormats=hls,dash,mp4"
+        )
+        x_st, _x_url, x_body, x_ck = _http_get_with_cookies(xhr_url, final_u, ck_str)
+        if x_st != 200 or not x_body:
+            continue
+        try:
+            xhr_data = json.loads(x_body)
+        except Exception:
+            continue
+        urls = _extract_eporner_xhr_candidates(xhr_data, target_height=target_height)
+        if urls:
+            return {
+                "urls": urls,
+                "referer": final_u,
+                "cookies": x_ck or ck_str,
+            }
+    return None
 
 
 def format_concise_error(
@@ -2200,6 +2437,23 @@ def resolve_with_playwright(
                 except Exception:
                     pass
                 check_stream(resp.url, resp.status, resp.headers, frame_referer=f_ref)
+                # Capture Eporner /xhr/video/ JSON payloads directly from the live browser
+                if "/xhr/video/" in (resp.url or "").lower() and resp.status == 200:
+                    try:
+                        xhr_json = resp.json()
+                        for ep_u in _extract_eporner_xhr_candidates(xhr_json, target_height=eff_target):
+                            ep_prio = 1 if ".m3u8" in ep_u.lower() else 5
+                            found_streams.append({
+                                "url": ep_u,
+                                "prio": ep_prio,
+                                "status": 200,
+                                "content_length": 0,
+                                "is_small_third_party": False,
+                                "headers": {},
+                                "referer": f_ref or page_url or ""
+                            })
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -2251,7 +2505,7 @@ def resolve_with_playwright(
                 not any(_is_verified_net(s) and s["prio"] <= 5 and _is_fresh(s["url"]) for s in found_streams)
                 and time.monotonic() < cand_deadline - 1.5
             ):
-                for sel in ("video", '[class*="play"]', 'button[aria-label*="Play"]'):
+                for sel in ('#ep-age-gate-enter', '.vjs-big-play-button', 'video', '[class*="play"]', 'button[aria-label*="Play"]'):
                     if time.monotonic() >= cand_deadline - 1.0:
                         break
                     try:
@@ -3464,49 +3718,169 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
 
         else:
             # Generic yt-dlp lane (adaptive 16 -> 8 -> 4 -> 1 speed ladder + completeness gate)
-            primary_cookies = clean_cookies if is_crawled_item else cookies
-            success, primary_stderr, c_err_primary = _run_ytdlp_with_speed_ladder(
-                raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                target_height=target_height, user_agent=user_agent, referer=referer, cookies=primary_cookies,
-                timeout_sec=2100.0, initial_phase_detail="Downloading via yt-dlp...",
-                expected_size_bytes=expected_size_bytes,
-                expected_duration_sec=expected_duration_sec,
-                enforce_expected_size=(not raw_is_manifest),
-                root_host=root_host
+            parsed_raw_path = (urllib.parse.urlparse(raw_url).path or "").lower()
+            is_eporner_page = (
+                "eporner.com" in root_host
+                and bool(_extract_eporner_video_id(raw_url))
+                and "/dload/" not in parsed_raw_path
             )
-            if c_err_primary:
-                completeness_err = c_err_primary
+            is_eporner_sniffed_av1 = (
+                "eporner.com" in raw_url.lower()
+                and ("-av1." in raw_url.lower() or "_av1." in raw_url.lower())
+                and bool(_extract_eporner_video_id(page_url or ""))
+            )
 
-            # Fallback handling for crawled item vs sniffed CDN
+            # Single-video sniffed Eporner AV1 stream -> upgrade to H.264 via watch page first (AV1 remains fallback)
+            if is_eporner_sniffed_av1 and page_url:
+                log_state(job_id, "eporner_h264_upgrade")
+                call_api(f"/internal/update/{job_id}", {
+                    "phase_detail": "Preferring H.264 stream over AV1..."
+                })
+                ep_up = resolve_eporner_streams(
+                    page_url,
+                    cookies=clean_cookies,
+                    user_agent=user_agent,
+                    target_height=effective_target_height,
+                )
+                if ep_up and ep_up.get("urls"):
+                    failed_ep_hosts: set = set()
+                    for cand_u in ep_up["urls"][:3]:
+                        c_host = (urllib.parse.urlparse(cand_u).hostname or "").lower()
+                        if c_host and c_host in failed_ep_hosts:
+                            continue
+                        _clear_job_dir(job_dir)
+                        ok_ep, err_ep, c_err_ep = _run_ytdlp_with_speed_ladder(
+                            cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=effective_target_height,
+                            user_agent=None,
+                            referer=ep_up["referer"],
+                            cookies=(ep_up.get("cookies") or None),
+                            impersonate="chrome",
+                            timeout_sec=900.0,
+                            initial_phase_detail="Downloading H.264 stream...",
+                            expected_size_bytes=0,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_ep:
+                            success = True
+                            break
+                        if c_host and "timed out" in (err_ep or "").lower():
+                            failed_ep_hosts.add(c_host)
+
+            primary_impersonate = "chrome" if is_eporner_page else None
+            primary_ua = None if is_eporner_page else user_agent
+            primary_ref = None if is_eporner_page else referer
+            primary_cookies = clean_cookies if is_crawled_item else cookies
+
             if not success:
-                if is_crawled_item:
-                    _clear_job_dir(job_dir)
-                    log_state(job_id, "item_impersonate_fallback")
+                success, primary_stderr, c_err_primary = _run_ytdlp_with_speed_ladder(
+                    raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                    target_height=target_height, user_agent=primary_ua, referer=primary_ref, cookies=primary_cookies,
+                    impersonate=primary_impersonate,
+                    timeout_sec=2100.0, initial_phase_detail="Downloading via yt-dlp...",
+                    expected_size_bytes=expected_size_bytes,
+                    expected_duration_sec=expected_duration_sec,
+                    enforce_expected_size=(not raw_is_manifest),
+                    root_host=root_host
+                )
+                if c_err_primary:
+                    completeness_err = c_err_primary
+
+            # Native HTTPS Eporner /xhr/video/ resolver (with /embed/ fallback + vid-s* -> dash-s* HLS mirror failover)
+            if not success and ("eporner.com" in root_host or "eporner.com" in (page_url or "").lower()):
+                ep_source_url = raw_url if _extract_eporner_video_id(raw_url) else (page_url or "")
+                if ep_source_url and _extract_eporner_video_id(ep_source_url):
+                    log_state(job_id, "eporner_xhr_fallback")
                     call_api(f"/internal/update/{job_id}", {
                         "progress": 0.0,
                         "downloaded_bytes": 0,
                         "total_bytes": 0,
                         "speed_text": "",
-                        "phase_detail": "Resolving crawled item with browser impersonation..."
+                        "phase_detail": "Resolving Eporner HD / HLS mirrors..."
                     })
-                    ok_imp, err_imp, c_err_imp = _run_ytdlp_with_speed_ladder(
-                        raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
-                        target_height=effective_target_height, user_agent=None, referer=referer, cookies=clean_cookies,
-                        impersonate="chrome", timeout_sec=900.0,
-                        initial_phase_detail="Downloading item via browser impersonation...",
-                        expected_size_bytes=expected_size_bytes,
-                        expected_duration_sec=expected_duration_sec,
-                        enforce_expected_size=False,
-                        root_host=root_host
+                    ep_res = resolve_eporner_streams(
+                        ep_source_url,
+                        cookies=clean_cookies,
+                        user_agent=user_agent,
+                        target_height=effective_target_height,
                     )
-                    if ok_imp:
-                        success = True
-                    else:
-                        if err_imp:
-                            fallback_stderr += f"\n{err_imp}"
-                        if c_err_imp and not completeness_err:
-                            completeness_err = c_err_imp
+                    if ep_res and ep_res.get("urls"):
+                        failed_ep_hosts = set()
+                        # If primary already timed out on a specific vid-s* host, skip straight to alternate host (e.g. dash-s* HLS)
+                        m_dead_h = re.search(r"host='([^']+eporner\.com)'", primary_stderr or "", re.IGNORECASE)
+                        if m_dead_h and "timed out" in (primary_stderr or "").lower():
+                            failed_ep_hosts.add(m_dead_h.group(1).lower())
+                        for cand_u in ep_res["urls"][:3]:
+                            c_host = (urllib.parse.urlparse(cand_u).hostname or "").lower()
+                            if c_host and c_host in failed_ep_hosts:
+                                continue
+                            _clear_job_dir(job_dir)
+                            is_hls_cand = ".m3u8" in cand_u.lower()
+                            call_api(f"/internal/update/{job_id}", {
+                                "progress": 0.0,
+                                "downloaded_bytes": 0,
+                                "total_bytes": 0,
+                                "speed_text": "",
+                                "phase_detail": "Downloading via Eporner HLS mirror..." if is_hls_cand else "Downloading Eporner H.264 stream..."
+                            })
+                            ok_ep, err_ep, c_err_ep = _run_ytdlp_with_speed_ladder(
+                                cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                                target_height=effective_target_height,
+                                user_agent=None,
+                                referer=ep_res["referer"],
+                                cookies=(ep_res.get("cookies") or None),
+                                impersonate="chrome",
+                                timeout_sec=900.0,
+                                initial_phase_detail="Downloading via Eporner HLS mirror..." if is_hls_cand else "Downloading Eporner H.264 stream...",
+                                expected_size_bytes=0,
+                                expected_duration_sec=expected_duration_sec,
+                                enforce_expected_size=False,
+                                root_host=root_host
+                            )
+                            if ok_ep:
+                                success = True
+                                break
+                            if err_ep:
+                                fallback_stderr += f"\n{err_ep}"
+                            if c_err_ep and not completeness_err:
+                                completeness_err = c_err_ep
+                            if c_host and "timed out" in (err_ep or "").lower():
+                                failed_ep_hosts.add(c_host)
 
+            # Fallback handling for crawled item vs sniffed CDN
+            if not success:
+                if is_crawled_item:
+                    if not primary_impersonate:
+                        _clear_job_dir(job_dir)
+                        log_state(job_id, "item_impersonate_fallback")
+                        call_api(f"/internal/update/{job_id}", {
+                            "progress": 0.0,
+                            "downloaded_bytes": 0,
+                            "total_bytes": 0,
+                            "speed_text": "",
+                            "phase_detail": "Resolving crawled item with browser impersonation..."
+                        })
+                        ok_imp, err_imp, c_err_imp = _run_ytdlp_with_speed_ladder(
+                            raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=effective_target_height, user_agent=None, referer=referer, cookies=clean_cookies,
+                            impersonate="chrome", timeout_sec=900.0,
+                            initial_phase_detail="Downloading item via browser impersonation...",
+                            expected_size_bytes=expected_size_bytes,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_imp:
+                            success = True
+                        else:
+                            if err_imp:
+                                fallback_stderr += f"\n{err_imp}"
+                            if c_err_imp and not completeness_err:
+                                completeness_err = c_err_imp
+
+                    if not success:
                         # Fast direct-HTTP escaped/KVS source resolver for crawled watch pages before Playwright
                         target_cookies = clean_cookies if (clean_cookies and extract_root_host(raw_url) in cookie_hosts) else None
                         http_res = resolve_media_from_page_http(
@@ -3916,6 +4290,18 @@ def dispatch_job(job: Dict[str, Any], uploader: GoogleDriveUploader) -> None:
         execute_single_download(job, uploader)
 
 
+def _is_ip_block_failure(err_text: str) -> bool:
+    if not err_text:
+        return False
+    low = err_text.lower()
+    return any(tok in low for tok in (
+        "unable to extract hash",
+        "authorization failed",
+        "http error 403",
+        "could not resolve downloadable media",
+    ))
+
+
 def main():
     if not JOB_ID or not WORKER_URL or not API_SECRET:
         sys.stderr.write("Missing mandatory environment variables\n")
@@ -3923,6 +4309,22 @@ def main():
 
     uploader = GoogleDriveUploader(GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN)
     log_state(JOB_ID, "booting")
+    host_ip_block_streak: Dict[str, int] = {}
+    poisoned_hosts: set = set()
+
+    def _record_job_outcome(job_obj: Dict[str, Any], err_obj: Optional[Exception]) -> None:
+        j_host = (job_obj.get("source_host") or extract_root_host(job_obj.get("url", "")) or "").strip().lower()
+        if not j_host:
+            return
+        if err_obj is None:
+            host_ip_block_streak[j_host] = 0
+            return
+        if _is_ip_block_failure(str(err_obj)):
+            cnt = host_ip_block_streak.get(j_host, 0) + 1
+            host_ip_block_streak[j_host] = cnt
+            if cnt >= 2 and j_host not in poisoned_hosts:
+                poisoned_hosts.add(j_host)
+                log_state(job_obj.get("job_id", JOB_ID), "host_ip_poisoned")
 
     try:
         try:
@@ -3943,10 +4345,12 @@ def main():
 
         try:
             dispatch_job(job, uploader)
+            _record_job_outcome(job, None)
         except ControlAbort as ca:
             log_state(JOB_ID, ca.signal)
             abort_active_resources()
-        except Exception:
+        except Exception as exc:
+            _record_job_outcome(job, exc)
             log_state(JOB_ID, "failed")
             abort_active_resources()
 
@@ -3957,7 +4361,8 @@ def main():
                 break
 
             try:
-                next_job = call_api("/internal/claim_next")
+                claim_payload = {"exclude_hosts": sorted(poisoned_hosts)} if poisoned_hosts else None
+                next_job = call_api("/internal/claim_next", claim_payload)
             except ControlAbort:
                 break
             except Exception:
@@ -3968,13 +4373,19 @@ def main():
                 log_state(next_id, "warm_claimed")
                 try:
                     dispatch_job(next_job, uploader)
+                    _record_job_outcome(next_job, None)
                 except ControlAbort as ca:
                     log_state(next_id, ca.signal)
                     abort_active_resources()
-                except Exception:
+                except Exception as exc:
+                    _record_job_outcome(next_job, exc)
                     log_state(next_id, "failed")
                     abort_active_resources()
                 continue
+
+            # If this runner's IP is poisoned for a host and no other hosts are queued, yield immediately
+            if poisoned_hosts:
+                break
 
             # Free remainder-of-minute warm-tail
             elapsed = time.monotonic() - RUNNER_START_TIME
