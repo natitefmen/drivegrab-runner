@@ -19,6 +19,7 @@ import threading
 import collections
 import base64
 import html
+import concurrent.futures
 from typing import Optional, List, Dict, Any, Tuple, Callable
 
 # Configuration
@@ -31,11 +32,13 @@ GDRIVE_CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 GDRIVE_REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
 CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB default (128 MiB for >=256 MiB files; exact multiple of 256 KiB)
-UPLOAD_STREAM_BLOCK_SIZE = 256 * 1024  # 256 KiB streaming block size
+UPLOAD_STREAM_BLOCK_SIZE = 2 * 1024 * 1024  # 2 MiB streaming block size
 RUNNER_START_TIME = time.monotonic()
 
 _CURRENT_SUBPROC: Optional[subprocess.Popen] = None
 _CURRENT_SESSION_URL: Optional[str] = None
+_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSION_URLS: Dict[str, str] = {}
 
 
 class ControlAbort(Exception):
@@ -45,9 +48,9 @@ class ControlAbort(Exception):
         super().__init__(f"Aborted by control signal: {signal}")
 
 
-def abort_active_resources(session_url: Optional[str] = None) -> None:
+def abort_active_resources(session_url: Optional[str] = None, job_id: Optional[str] = None) -> None:
     global _CURRENT_SUBPROC, _CURRENT_SESSION_URL
-    if _CURRENT_SUBPROC and _CURRENT_SUBPROC.poll() is None:
+    if job_id is None and _CURRENT_SUBPROC and _CURRENT_SUBPROC.poll() is None:
         try:
             _CURRENT_SUBPROC.terminate()
             _CURRENT_SUBPROC.wait(timeout=2.0)
@@ -58,15 +61,28 @@ def abort_active_resources(session_url: Optional[str] = None) -> None:
                 pass
         _CURRENT_SUBPROC = None
 
-    target_session = session_url or _CURRENT_SESSION_URL
-    if target_session:
+    targets: List[str] = []
+    with _SESSION_LOCK:
+        if session_url:
+            targets.append(session_url)
+        elif job_id:
+            s_url = _ACTIVE_SESSION_URLS.pop(job_id, None)
+            if s_url:
+                targets.append(s_url)
+        else:
+            targets.extend(_ACTIVE_SESSION_URLS.values())
+            _ACTIVE_SESSION_URLS.clear()
+            if _CURRENT_SESSION_URL:
+                targets.append(_CURRENT_SESSION_URL)
+            _CURRENT_SESSION_URL = None
+
+    for target_session in targets:
         try:
             req = urllib.request.Request(target_session, headers={"Content-Length": "0"}, method="DELETE")
             with urllib.request.urlopen(req, timeout=10) as _:
                 pass
         except Exception:
             pass
-        _CURRENT_SESSION_URL = None
 
 
 def log_state(job_id: str, state: str, code: Optional[str] = None) -> None:
@@ -263,27 +279,111 @@ class GoogleDriveUploader:
         self.refresh_token = refresh_token
         self.access_token: Optional[str] = None
         self.token_expiry: float = 0.0
+        self._token_lock = threading.Lock()
+        self._folder_lock = threading.Lock()
+        self._folder_cache: Dict[str, Tuple[float, set]] = {}
+
+    @staticmethod
+    def _split_filename_stem_ext(name: str) -> Tuple[str, str]:
+        trimmed = (name or "").strip()
+        if not trimmed:
+            return ("File", "")
+        m_comp = re.search(r'\.(part\d+\.rar|tar\.gz|tar\.bz2|tar\.xz)$', trimmed, re.IGNORECASE)
+        if m_comp:
+            stem = trimmed[:m_comp.start()].strip() or "File"
+            return (stem, m_comp.group(0))
+        m_single = re.search(
+            r'\.(mp4|mkv|webm|mov|m4v|ts|avi|flv|wmv|zip|rar|7z|gz|tgz|001|jpg|jpeg|png|webp|gif|bmp|mp3|m4a|flac|wav|aac|ogg|pdf|txt|json|csv|doc|docx|xls|xlsx|epub|apk)$',
+            trimmed,
+            re.IGNORECASE,
+        )
+        if m_single:
+            stem = trimmed[:m_single.start()].strip() or "File"
+            return (stem, m_single.group(0))
+        return (trimmed, "")
+
+    def list_folder_filenames_lower(self, folder_id: str) -> set:
+        names = set()
+        if not folder_id:
+            return names
+        page_token: Optional[str] = None
+        pages = 0
+        try:
+            token = self.get_access_token()
+            while pages < 5:
+                q = f"'{folder_id}' in parents and trashed = false"
+                url = (
+                    "https://www.googleapis.com/drive/v3/files"
+                    f"?q={urllib.parse.quote(q)}&fields=nextPageToken,files(name)&pageSize=1000"
+                )
+                if page_token:
+                    url += f"&pageToken={urllib.parse.quote(page_token)}"
+                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    for f in data.get("files") or []:
+                        n = (f.get("name") or "").strip().lower()
+                        if n:
+                            names.add(n)
+                    page_token = data.get("nextPageToken")
+                    pages += 1
+                    if not page_token:
+                        break
+        except Exception:
+            pass
+        return names
+
+    def ensure_unique_drive_filename(self, filename: str, folder_id: str) -> str:
+        clean_fn = (filename or "File").strip() or "File"
+        target_folder = folder_id or "root"
+        with self._folder_lock:
+            now = time.monotonic()
+            cached = self._folder_cache.get(target_folder)
+            if cached is None or (now - cached[0]) > 45.0:
+                live_names = self.list_folder_filenames_lower(target_folder)
+                prev_names = cached[1] if cached is not None else set()
+                merged = set(prev_names) | set(live_names)
+                self._folder_cache[target_folder] = (now, merged)
+            else:
+                merged = cached[1]
+
+            if clean_fn.lower() not in merged:
+                merged.add(clean_fn.lower())
+                return clean_fn
+
+            stem, ext = self._split_filename_stem_ext(clean_fn)
+            base_stem = re.sub(r'\s+\(\d+\)$', '', stem).strip() or stem
+            for n in range(1, 10000):
+                cand = f"{base_stem} ({n}){ext}"
+                if cand.lower() not in merged:
+                    merged.add(cand.lower())
+                    return cand
+
+            fallback = f"{base_stem} ({int(time.time())}){ext}"
+            merged.add(fallback.lower())
+            return fallback
 
     def get_access_token(self, force_refresh: bool = False) -> str:
-        now = time.monotonic()
-        if not force_refresh and self.access_token and now < self.token_expiry - 60:
-            return self.access_token
+        with self._token_lock:
+            now = time.monotonic()
+            if not force_refresh and self.access_token and now < self.token_expiry - 60:
+                return self.access_token
 
-        token_url = "https://oauth2.googleapis.com/token"
-        params = urllib.parse.urlencode({
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "refresh_token": self.refresh_token,
-            "grant_type": "refresh_token"
-        }).encode("utf-8")
+            token_url = "https://oauth2.googleapis.com/token"
+            params = urllib.parse.urlencode({
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "refresh_token": self.refresh_token,
+                "grant_type": "refresh_token"
+            }).encode("utf-8")
 
-        req = urllib.request.Request(token_url, data=params, headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            self.access_token = data["access_token"]
-            expires_in = int(data.get("expires_in", 3600))
-            self.token_expiry = now + expires_in
-            return self.access_token
+            req = urllib.request.Request(token_url, data=params, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                self.access_token = data["access_token"]
+                expires_in = int(data.get("expires_in", 3600))
+                self.token_expiry = now + expires_in
+                return self.access_token
 
     @staticmethod
     def select_chunk_size(file_size: int) -> int:
@@ -367,7 +467,7 @@ class GoogleDriveUploader:
         try:
             if conn.sock:
                 conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
         except Exception:
             pass
         return conn
@@ -428,7 +528,9 @@ class GoogleDriveUploader:
         upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
             filename, folder_id, content_type, file_size, job_id
         )
-        _CURRENT_SESSION_URL = upload_uri
+        with _SESSION_LOCK:
+            _ACTIVE_SESSION_URLS[job_id] = upload_uri
+            _CURRENT_SESSION_URL = upload_uri
 
         prog_lock = threading.Lock()
         prog_state: Dict[str, Any] = {
@@ -446,7 +548,7 @@ class GoogleDriveUploader:
                 prev_t = time.monotonic()
                 ema_bps = 0.0
                 speed_text = ""
-                while not stop_event.wait(0.75):
+                while not stop_event.wait(0.50):
                     now = time.monotonic()
                     with prog_lock:
                         uploaded = int(prog_state["uploaded"])
@@ -468,7 +570,7 @@ class GoogleDriveUploader:
                         prev_bytes = uploaded
                         prev_t = now
 
-                    if uploaded != last_sent_bytes or (now - last_sent_t) >= 2.0:
+                    if uploaded != last_sent_bytes or (now - last_sent_t) >= 1.2:
                         pct = min(99.0, (uploaded / max(1, file_size)) * 100.0)
                         try:
                             try:
@@ -677,6 +779,8 @@ class GoogleDriveUploader:
             stop_event.set()
             if reporter_thread is not None:
                 reporter_thread.join(timeout=5.0)
+            with _SESSION_LOCK:
+                _ACTIVE_SESSION_URLS.pop(job_id, None)
             _close_conn()
             if abort_holder[0] is not None:
                 raise abort_holder[0]
@@ -1007,7 +1111,7 @@ def build_ytdlp_cmd(
     if cookies:
         cmd.extend(["--add-header", f"Cookie:{cookies}"])
 
-    if allow_unsafe_ext or is_php_endpoint or "/get_file/" in parsed_path or "/get_video/" in parsed_path:
+    if allow_unsafe_ext or is_php_endpoint or "/get_file/" in parsed_path or "/get_video/" in parsed_path or "/get_stream/" in parsed_path:
         cmd.extend(["--compat-options", "allow-unsafe-ext"])
 
     cmd.extend(["--", target_url])
@@ -1019,7 +1123,7 @@ def run_process_with_heartbeat(
     job_id: str,
     phase_detail: str,
     timeout_sec: float = 2100.0,
-    heartbeat_interval: float = 0.75,
+    heartbeat_interval: float = 0.45,
     stall_timeout_sec: Optional[float] = 120.0,
     watch_dir: Optional[str] = None,
     stats_out: Optional[Dict[str, Any]] = None
@@ -1512,7 +1616,10 @@ _JUNK_EMBED_HOST_TOKENS = (
     "chaturbate.com", "dreamserve.dev", "vesexihutunujo",
     "doubleclick", "googlesyndication", "exoclick", "juicyads",
     "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
-    "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven"
+    "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven",
+    "addtoany.com", "sharethis.com", "addthis.com", "disqus.com",
+    "platform.twitter.com", "twitter.com/widgets", "connect.facebook.net",
+    "facebook.com/plugins", "googletagmanager", "google-analytics"
 )
 
 
@@ -1578,13 +1685,19 @@ def extract_media_urls_from_html(
         val = m.group(3).strip()
         if is_text:
             kvs_texts[key_base] = val
-        elif val.startswith(("http://", "https://", "//")):
+        elif (
+            val.startswith(("http://", "https://", "//", "/"))
+            or "get_stream/" in val.lower()
+            or "get_file/" in val.lower()
+            or any(ext in val.lower() for ext in (".mp4", ".m3u8", ".mpd"))
+        ):
             kvs_urls[key_base] = val
     for k_base, k_url in kvs_urls.items():
         k_low = k_url.lower()
         # Skip non-media upsell links (e.g. ?upgrade=true)
         if not (
             "/get_file/" in k_low
+            or "get_stream/" in k_low
             or any(ext in k_low for ext in (".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov"))
         ):
             continue
@@ -1645,6 +1758,14 @@ def extract_media_urls_from_html(
     # 3c. Root-relative quoted direct media paths
     for m in re.finditer(
         r'''["'](/[^"'<>\s]+?\.(?:m3u8|mpd|mp4|webm|mkv|mov)(?:[?/#][^"'<>\s]*)?)["']''',
+        clean_html,
+        re.IGNORECASE,
+    ):
+        raw_items.append((m.group(1), ""))
+
+    # 3d. Relative KVS get_stream/ paths (e.g. real4kporn.com: "get_stream/10561-2160.mp4?md5=...")
+    for m in re.finditer(
+        r'''["']((?:\./|/)?get_stream/[^"'<>\s]+?\.(?:mp4|m3u8|webm)(?:[?/#][^"'<>\s]*)?)["']''',
         clean_html,
         re.IGNORECASE,
     ):
@@ -1747,12 +1868,15 @@ def resolve_media_from_page_http(
                 jar[k.strip()] = (v or "").strip()
         return "; ".join(f"{k}={v}" for k, v in jar.items())
 
-    def _fetch_once(cookie_hdr: Optional[str]) -> Tuple[int, str, str, List[Tuple[str, str]]]:
+    def _fetch_once(cookie_hdr: Optional[str], url_override: Optional[str] = None, referer_override: Optional[str] = None) -> Tuple[int, str, str, List[Tuple[str, str]]]:
+        fetch_url = url_override or target_url
         req_headers = dict(base_headers)
+        if referer_override:
+            req_headers["Referer"] = referer_override
         if cookie_hdr:
             req_headers["Cookie"] = cookie_hdr
         html_out = ""
-        f_url = target_url
+        f_url = fetch_url
         r_cookies: List[Tuple[str, str]] = []
         status_code = 0
         fetched = False
@@ -1762,7 +1886,7 @@ def resolve_media_from_page_http(
             resp = None
             try:
                 resp = cffi_requests.get(
-                    target_url,
+                    fetch_url,
                     headers=req_headers,
                     impersonate="chrome",
                     timeout=20,
@@ -1771,7 +1895,7 @@ def resolve_media_from_page_http(
                 )
                 fetched = True
                 status_code = int(getattr(resp, "status_code", 200) or 200)
-                f_url = str(getattr(resp, "url", None) or target_url)
+                f_url = str(getattr(resp, "url", None) or fetch_url)
                 if not is_ssrf_safe_url(f_url):
                     return (0, "", "", [])
                 ct_hdr = resp.headers.get("content-type", "") if getattr(resp, "headers", None) else ""
@@ -1814,10 +1938,10 @@ def resolve_media_from_page_http(
             urllib_headers = dict(req_headers)
             urllib_headers["User-Agent"] = ua
             try:
-                req = urllib.request.Request(target_url, headers=urllib_headers)
+                req = urllib.request.Request(fetch_url, headers=urllib_headers)
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     status_code = int(getattr(resp, "status", 200) or 200)
-                    f_url = resp.geturl() or target_url
+                    f_url = resp.geturl() or fetch_url
                     if not is_ssrf_safe_url(f_url):
                         return (0, "", "", [])
                     ct_hdr = resp.headers.get("Content-Type", "")
@@ -1834,7 +1958,7 @@ def resolve_media_from_page_http(
                     except Exception:
                         pass
             except urllib.error.HTTPError as he:
-                return (int(getattr(he, "code", 0) or 0), target_url, "", [])
+                return (int(getattr(he, "code", 0) or 0), fetch_url, "", [])
             except Exception:
                 return (0, "", "", [])
 
@@ -1860,6 +1984,36 @@ def resolve_media_from_page_http(
             final_url = f_url
             used_cookie_base = attempt_cookies
             resp_cookie_pairs = r_cookies
+            break
+
+        # Unwrap up to 2 non-junk player <iframe> embeds (e.g. real4kporn.com/embed/<id>) over HTTP before Playwright
+        outer_root = extract_root_host(f_url)
+        embed_candidates: List[str] = []
+        seen_emb = set()
+        for m_ifr in re.finditer(r'<iframe\b[^>]+src\s*=\s*(?:["\']([^"\']+)["\']|([^\s>"\']+))', html_text, re.IGNORECASE):
+            raw_src = (m_ifr.group(1) or m_ifr.group(2) or "").strip()
+            if not raw_src or raw_src.startswith(("data:", "about:", "javascript:")):
+                continue
+            emb_u = urllib.parse.urljoin(f_url, raw_src).strip()
+            if emb_u in seen_emb or _is_junk_embed_url(emb_u) or not is_ssrf_safe_url(emb_u):
+                continue
+            seen_emb.add(emb_u)
+            embed_candidates.append(emb_u)
+
+        embed_candidates.sort(key=lambda u: (0 if extract_root_host(u) == outer_root else 1, 0 if "/embed" in u.lower() else 1))
+        for emb_u in embed_candidates[:2]:
+            emb_cookies = _merge_cookies(attempt_cookies, r_cookies) or None
+            e_status, e_url, e_html, e_cookies = _fetch_once(emb_cookies, url_override=emb_u, referer_override=f_url)
+            if not e_url or not e_html or e_status in (401, 403) or _looks_like_waf_challenge(e_html):
+                continue
+            emb_ranked = extract_media_urls_from_html(e_html, e_url, target_height=target_height)
+            if emb_ranked:
+                ranked = emb_ranked
+                final_url = e_url
+                used_cookie_base = emb_cookies
+                resp_cookie_pairs = e_cookies
+                break
+        if ranked:
             break
 
     if not ranked:
@@ -3434,17 +3588,35 @@ def download_direct_with_aria2_or_curl(
             pass
         return False
 
+    def _has_valid_partial_file(p: pathlib.Path) -> bool:
+        try:
+            if not p.is_file() or p.stat().st_size <= 256 * 1024:
+                return False
+            with open(p, "rb") as fh:
+                hdr = fh.read(256).strip().lower()
+            if hdr.startswith((b"<!doc", b"<html", b"<head", b"<?xml", b'{"error')):
+                return False
+            return True
+        except Exception:
+            return False
+
     aria2_bin = shutil.which("aria2c")
     if aria2_bin:
         backoff_count = 0
-        for conns in (8, 4, 1):
-            _clear_job_dir(job_dir)
-            max_tries, retry_wait = ("3", "2") if conns >= 4 else ("5", "3")
+        for conns in (12, 6, 2):
+            existing_target = pathlib.Path(job_dir) / target_fn
+            existing_ctrl = pathlib.Path(job_dir) / f"{target_fn}.aria2"
+            if existing_target.exists() and not existing_ctrl.exists() and not _has_valid_partial_file(existing_target):
+                _clear_job_dir(job_dir)
+            max_tries, retry_wait = ("4", "1") if conns >= 6 else ("6", "2")
             cmd_a2 = [
                 aria2_bin,
+                "--continue=true",
                 "-x", str(conns),
                 "-s", str(conns),
-                "-k", "1M",
+                "-k", "4M",
+                "--optimize-concurrent-downloads=true",
+                "--stream-piece-selector=inorder",
                 "--disk-cache=64M",
                 "--disable-ipv6=true",
                 f"--max-tries={max_tries}",
@@ -3470,7 +3642,7 @@ def download_direct_with_aria2_or_curl(
             dl_stats: Dict[str, Any] = {}
             ret_a2, stderr_a2 = run_process_with_heartbeat(
                 cmd_a2, job_id, f"Downloading directly via aria2c ({conns} conns)...",
-                timeout_sec=2100.0, watch_dir=job_dir, stats_out=dl_stats
+                timeout_sec=2250.0, watch_dir=job_dir, stats_out=dl_stats
             )
             if ret_a2 == 0:
                 cand_files = [
@@ -3494,7 +3666,7 @@ def download_direct_with_aria2_or_curl(
                 is_rl = _is_transient_rate_limit(stderr_a2)
                 is_expired = bool(re.search(r'(?:status(?:\s+code)?[:=\s]+(?:403|410)|errorcode=22)', stderr_a2 or "", re.I))
                 if is_rl:
-                    backoff_s = 10 if backoff_count == 0 else 20
+                    backoff_s = 8 if backoff_count == 0 else 16
                     backoff_count += 1
                     call_api(f"/internal/update/{job_id}", {
                         "phase_detail": f"CDN busy — backing off {backoff_s}s..."
@@ -3502,12 +3674,18 @@ def download_direct_with_aria2_or_curl(
                     time.sleep(backoff_s)
                 if is_rl or is_expired:
                     _try_re_resolve()
-            _clear_job_dir(job_dir)
+            # Preserve valid partial files & .aria2 control state across tier step-downs so aria2c resumes!
+            if existing_target.exists() and not existing_ctrl.exists() and not _has_valid_partial_file(existing_target):
+                _clear_job_dir(job_dir)
 
-    # Step 3: Clear job_dir before resumable urllib fallback (preserves bytes across mid-stream CDN drops!)
-    _clear_job_dir(job_dir)
+    # Step 3: Resumable streaming fallback (curl_cffi Chrome TLS first, then urllib; 256 KiB chunks)
     target_path = pathlib.Path(job_dir) / target_fn
-    dl_bytes = 0
+    ctrl_path = pathlib.Path(job_dir) / f"{target_fn}.aria2"
+    if ctrl_path.exists() or not _has_valid_partial_file(target_path):
+        _clear_job_dir(job_dir)
+        dl_bytes = 0
+    else:
+        dl_bytes = target_path.stat().st_size
     tot_len = 0
 
     for u_attempt in range(5):
@@ -3523,6 +3701,98 @@ def download_direct_with_aria2_or_curl(
             headers["Cookie"] = cookies
         if dl_bytes > 0:
             headers["Range"] = f"bytes={dl_bytes}-"
+
+        # 3a: Try curl_cffi Chrome-impersonated Range streaming first (faster & bypasses TLS blocks)
+        cffi_used = False
+        try:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            cffi_resp = cffi_requests.get(
+                cur_url,
+                headers={k: v for k, v in headers.items() if k.lower() != "user-agent"},
+                impersonate="chrome",
+                timeout=(15, 45),
+                allow_redirects=True,
+                stream=True,
+            )
+            cffi_used = True
+            try:
+                sc = int(getattr(cffi_resp, "status_code", 0) or 0)
+                if sc == 429 and root_host:
+                    report_host_cooldown(root_host, 60, "Rate limited (429)")
+                if sc == 416 and tot_len > 0 and dl_bytes >= tot_len:
+                    break
+                if sc in (403, 410, 429, 503) and u_attempt < 3:
+                    if sc in (429, 503):
+                        time.sleep(8)
+                    _try_re_resolve()
+                    continue
+                if sc in (200, 206):
+                    cr_hdr = cffi_resp.headers.get("content-range", "")
+                    m_cr = re.search(r'/(\d+)\s*$', cr_hdr)
+                    if m_cr:
+                        tot_len = int(m_cr.group(1))
+                    elif sc == 200:
+                        cl_val = int(cffi_resp.headers.get("content-length", "0") or "0")
+                        if cl_val > 0:
+                            tot_len = cl_val
+                    if dl_bytes > 0 and sc == 200:
+                        dl_bytes = 0
+                        open_mode = "wb"
+                    else:
+                        open_mode = "ab" if dl_bytes > 0 else "wb"
+                    last_hb_bytes = dl_bytes
+                    last_active = time.monotonic()
+                    last_hb = time.monotonic()
+                    got_this_pass = 0
+                    with open(target_path, open_mode) as out_f:
+                        for chunk in cffi_resp.iter_content(chunk_size=256 * 1024):
+                            if not chunk:
+                                continue
+                            out_f.write(chunk)
+                            n_b = len(chunk)
+                            dl_bytes += n_b
+                            got_this_pass += n_b
+                            last_active = time.monotonic()
+                            now = time.monotonic()
+                            if now - last_hb >= 0.6:
+                                elapsed = max(0.001, now - last_hb)
+                                bytes_diff = dl_bytes - last_hb_bytes
+                                speed_bps = bytes_diff / elapsed
+                                speed_text = f"{speed_bps / (1024 * 1024):.1f} MB/s" if speed_bps >= 1024 * 1024 else f"{speed_bps / 1024:.0f} KB/s"
+                                last_hb = now
+                                last_hb_bytes = dl_bytes
+                                dl_pct = (dl_bytes / tot_len * 100.0) if tot_len > 0 else 0.0
+                                call_api(f"/internal/update/{job_id}", {
+                                    "progress": min(99.0, max(0.0, dl_pct)),
+                                    "downloaded_bytes": dl_bytes,
+                                    "total_bytes": tot_len,
+                                    "speed_text": speed_text,
+                                    "phase_detail": "Downloading"
+                                })
+                            if time.monotonic() - last_active > 45:
+                                raise TimeoutError("Stall watchdog triggered in streaming download")
+                    if tot_len > 0 and dl_bytes >= tot_len:
+                        break
+                    if tot_len == 0 and got_this_pass > 50 * 1024:
+                        break
+                    if got_this_pass > 0 and u_attempt < 4:
+                        time.sleep(1.5)
+                        continue
+            finally:
+                try:
+                    cffi_resp.close()
+                except Exception:
+                    pass
+        except ImportError:
+            cffi_used = False
+        except Exception:
+            if dl_bytes > 0 and u_attempt < 4:
+                time.sleep(1.5)
+                continue
+            cffi_used = False
+
+        if cffi_used:
+            continue
 
         try:
             req = urllib.request.Request(cur_url, headers=headers)
@@ -3559,7 +3829,7 @@ def download_direct_with_aria2_or_curl(
                     got_this_pass = 0
                     with open(target_path, open_mode) as out_f:
                         while True:
-                            chunk = resp.read(64 * 1024)
+                            chunk = resp.read(256 * 1024)
                             if not chunk:
                                 break
                             out_f.write(chunk)
@@ -3568,7 +3838,7 @@ def download_direct_with_aria2_or_curl(
                             got_this_pass += n_b
                             last_active = time.monotonic()
                             now = time.monotonic()
-                            if now - last_hb >= 1.5:
+                            if now - last_hb >= 0.6:
                                 elapsed = max(0.001, now - last_hb)
                                 bytes_diff = dl_bytes - last_hb_bytes
                                 speed_bps = bytes_diff / elapsed
@@ -3777,7 +4047,68 @@ def valid_upload_candidates(
     return candidates
 
 
-def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) -> None:
+def _bg_upload_task(
+    job_id: str,
+    file_path: str,
+    final_fn: str,
+    folder_id: str,
+    fsize: int,
+    job_dir: str,
+    cdl_appdata_dir: str,
+    uploader: GoogleDriveUploader
+) -> None:
+    try:
+        def on_upload_prog(pct, uploaded_b, tot_b, speed_text=""):
+            payload: Dict[str, Any] = {
+                "progress": pct,
+                "downloaded_bytes": uploaded_b,
+                "total_bytes": tot_b,
+                "phase_detail": "Uploading to Drive"
+            }
+            if speed_text:
+                payload["speed_text"] = speed_text
+            call_api(f"/internal/update/{job_id}", payload)
+
+        res = uploader.upload_file(file_path, final_fn, folder_id, job_id, on_progress=on_upload_prog)
+        if not res or not res.get("id"):
+            raise RuntimeError("Google Drive upload failed to return file ID")
+
+        log_state(job_id, "completed")
+        call_api(f"/internal/update/{job_id}", {
+            "status": "completed",
+            "filename": final_fn,
+            "progress": 100.0,
+            "downloaded_bytes": fsize,
+            "total_bytes": fsize,
+            "verified_size_bytes": fsize,
+            "speed_text": "",
+            "phase_detail": "Saved to Drive"
+        })
+    except ControlAbort as ca:
+        log_state(job_id, ca.signal)
+        abort_active_resources(job_id=job_id)
+    except Exception as e:
+        log_state(job_id, "failed")
+        clean_err = sanitize_text(str(e))
+        try:
+            call_api(f"/internal/update/{job_id}", {
+                "status": "failed",
+                "error": clean_err,
+                "speed_text": ""
+            })
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        shutil.rmtree(cdl_appdata_dir, ignore_errors=True)
+
+
+def execute_single_download(
+    job: Dict[str, Any],
+    uploader: GoogleDriveUploader,
+    upload_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None,
+    pending_uploads: Optional[List[concurrent.futures.Future]] = None
+) -> None:
     global _CURRENT_SUBPROC
     job_id = job["job_id"]
     raw_url = job.get("url", "")
@@ -3815,6 +4146,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
     job_dir = f"/tmp/drivegrab/{job_id}"
     cdl_appdata_dir = f"/tmp/drivegrab/cdl_app_{job_id}"
     os.makedirs(job_dir, exist_ok=True)
+    transferred_to_bg = False
 
     try:
         log_state(job_id, "downloading")
@@ -3857,7 +4189,11 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                     raise RuntimeError("Host server is currently under maintenance")
                 if resolved and resolved.get("url"):
                     direct_url = resolved["url"]
-                    pref_name = resolved.get("filename") or safe_name
+                    safe_stem_check, _ = GoogleDriveUploader._split_filename_stem_ext(safe_name)
+                    if re.search(r'\s+\(\d+\)$', safe_stem_check):
+                        pref_name = safe_name
+                    else:
+                        pref_name = resolved.get("filename") or safe_name
                     success = download_direct_with_aria2_or_curl(
                         direct_url, job_dir, pref_name, job_id,
                         referer=resolved.get("referer") or raw_url,
@@ -3993,8 +4329,9 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
                         if c_host and "timed out" in (err_ep or "").lower():
                             failed_ep_hosts.add(c_host)
 
-            primary_impersonate = "chrome" if is_eporner_page else None
-            primary_ua = None if is_eporner_page else user_agent
+            is_kvs_stream_url = ("/get_stream/" in parsed_raw_path or "/get_file/" in parsed_raw_path)
+            primary_impersonate = "chrome" if (is_eporner_page or is_kvs_stream_url) else None
+            primary_ua = None if primary_impersonate else user_agent
             primary_ref = None if is_eporner_page else referer
             primary_cookies = clean_cookies if is_crawled_item else cookies
             skip_playwright_on_blackhole = False
@@ -4440,7 +4777,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
             if extracted_files:
                 for ext_f in extracted_files:
                     ef_path = ext_f
-                    ef_name = os.path.basename(ext_f)
+                    ef_name = uploader.ensure_unique_drive_filename(os.path.basename(ext_f), folder_id)
                     if ef_path.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts")):
                         ef_path = rebuild_video(ef_path)
                     fsize = os.path.getsize(ef_path)
@@ -4482,7 +4819,8 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
             if not verify_video_integrity(file_path):
                 raise RuntimeError("Video failed 3-point seek integrity verification")
 
-        # Upload
+        # Upload (Layer 2 Drive auto-numbering + background pipelining)
+        final_fn = uploader.ensure_unique_drive_filename(final_fn, folder_id)
         log_state(job_id, "uploading")
         fsize = os.path.getsize(file_path)
         call_api(f"/internal/update/{job_id}", {
@@ -4494,6 +4832,15 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
             "speed_text": "",
             "phase_detail": "Uploading"
         })
+
+        if upload_pool is not None and pending_uploads is not None:
+            fut = upload_pool.submit(
+                _bg_upload_task,
+                job_id, file_path, final_fn, folder_id, fsize, job_dir, cdl_appdata_dir, uploader
+            )
+            pending_uploads.append(fut)
+            transferred_to_bg = True
+            return
 
         def on_upload_prog(pct, uploaded_b, tot_b, speed_text=""):
             payload: Dict[str, Any] = {
@@ -4513,6 +4860,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         log_state(job_id, "completed")
         call_api(f"/internal/update/{job_id}", {
             "status": "completed",
+            "filename": final_fn,
             "progress": 100.0,
             "downloaded_bytes": fsize,
             "total_bytes": fsize,
@@ -4522,7 +4870,7 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         })
 
     except ControlAbort:
-        abort_active_resources()
+        abort_active_resources(job_id=job_id)
         raise
     except Exception as e:
         log_state(job_id, "failed")
@@ -4534,8 +4882,9 @@ def execute_single_download(job: Dict[str, Any], uploader: GoogleDriveUploader) 
         })
         raise
     finally:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        shutil.rmtree(cdl_appdata_dir, ignore_errors=True)
+        if not transferred_to_bg:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            shutil.rmtree(cdl_appdata_dir, ignore_errors=True)
 
 
 def execute_batch_direct(job: Dict[str, Any], uploader: GoogleDriveUploader) -> None:
@@ -4577,7 +4926,8 @@ def execute_batch_direct(job: Dict[str, Any], uploader: GoogleDriveUploader) -> 
                 if ret == 0 and os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024:
                     if dest_path.lower().endswith((".mp4", ".mkv", ".webm")):
                         dest_path = rebuild_video(dest_path)
-                    uploader.upload_file(dest_path, safe_fn, folder_id, job_id)
+                    unique_fn = uploader.ensure_unique_drive_filename(safe_fn, folder_id)
+                    uploader.upload_file(dest_path, unique_fn, folder_id, job_id)
                     completed += 1
 
                 prog = round((completed / total) * 100.0, 1)
@@ -4609,14 +4959,19 @@ def execute_batch_direct(job: Dict[str, Any], uploader: GoogleDriveUploader) -> 
         raise
 
 
-def dispatch_job(job: Dict[str, Any], uploader: GoogleDriveUploader) -> None:
+def dispatch_job(
+    job: Dict[str, Any],
+    uploader: GoogleDriveUploader,
+    upload_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None,
+    pending_uploads: Optional[List[concurrent.futures.Future]] = None
+) -> None:
     mode = job.get("job_mode", "single")
     if mode == "linkgrabber_analyze":
         execute_linkgrabber_analyze(job)
     elif mode == "batch_direct":
         execute_batch_direct(job, uploader)
     else:
-        execute_single_download(job, uploader)
+        execute_single_download(job, uploader, upload_pool=upload_pool, pending_uploads=pending_uploads)
 
 
 def _is_ip_block_failure(err_text: str) -> bool:
@@ -4681,9 +5036,37 @@ def main():
         sys.exit(1)
 
     uploader = GoogleDriveUploader(GDRIVE_CLIENT_ID, GDRIVE_CLIENT_SECRET, GDRIVE_REFRESH_TOKEN)
+    upload_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    pending_uploads: List[concurrent.futures.Future] = []
     log_state(JOB_ID, "booting")
     host_ip_block_streak: Dict[str, int] = {}
     poisoned_hosts: set = set()
+
+    def _prune_uploads(wait_if_full: bool = False) -> bool:
+        finished_any = False
+        still_running: List[concurrent.futures.Future] = []
+        for f in pending_uploads:
+            if f.done():
+                finished_any = True
+                try:
+                    f.result()
+                except Exception:
+                    pass
+            else:
+                still_running.append(f)
+        pending_uploads[:] = still_running
+        if wait_if_full and len(pending_uploads) >= 2:
+            done_set, not_done = concurrent.futures.wait(
+                pending_uploads, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            finished_any = bool(done_set)
+            for f in done_set:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+            pending_uploads[:] = list(not_done)
+        return finished_any
 
     def _record_job_outcome(job_obj: Dict[str, Any], err_obj: Optional[Exception]) -> None:
         j_host = (job_obj.get("source_host") or extract_root_host(job_obj.get("url", "")) or "").strip().lower()
@@ -4705,19 +5088,24 @@ def main():
         except ControlAbort:
             log_state(JOB_ID, "aborted_before_start")
             sys.exit(0)
+        except urllib.error.HTTPError as he:
+            if he.code in (404, 409, 410):
+                log_state(JOB_ID, "already_handled")
+                sys.exit(0)
+            raise
 
         if not job or not job.get("job_id"):
-            log_state(JOB_ID, "claim_failed")
-            sys.exit(1)
+            log_state(JOB_ID, "already_handled")
+            sys.exit(0)
 
-        if job.get("status") == "aborted" or job.get("control") in ("pause", "stop", "deleted"):
+        if job.get("status") in ("aborted", "completed", "failed", "stopped", "cancelled") or job.get("control") in ("pause", "stop", "deleted"):
             log_state(JOB_ID, "aborted_before_start")
             sys.exit(0)
 
         log_state(JOB_ID, "claimed")
 
         try:
-            dispatch_job(job, uploader)
+            dispatch_job(job, uploader, upload_pool=upload_pool, pending_uploads=pending_uploads)
             _record_job_outcome(job, None)
         except ControlAbort as ca:
             log_state(JOB_ID, ca.signal)
@@ -4727,13 +5115,18 @@ def main():
             log_state(JOB_ID, "failed")
             abort_active_resources()
 
-        # Continuous Multi-Queue Chaining + remainder-of-minute Warm-Tail
+        # Continuous Multi-Queue Chaining + 3-minute Warm Standby (1.0s poll)
         # Alt runner (macos-15) only handles its handed-off job and exits so regular jobs stay on fast ubuntu-24.04
         is_alt_runner = os.environ.get("ALT_RUNNER", "").strip() == "1"
+        idle_since = time.monotonic()
+        WARM_STANDBY_SECONDS = 180.0
         while not is_alt_runner:
             elapsed = time.monotonic() - RUNNER_START_TIME
             if elapsed >= 2280:  # 38 minutes max runner runtime
                 break
+
+            if _prune_uploads(wait_if_full=True):
+                idle_since = time.monotonic()
 
             try:
                 claim_payload = {"exclude_hosts": sorted(poisoned_hosts)} if poisoned_hosts else None
@@ -4747,7 +5140,7 @@ def main():
                 next_id = next_job["job_id"]
                 log_state(next_id, "warm_claimed")
                 try:
-                    dispatch_job(next_job, uploader)
+                    dispatch_job(next_job, uploader, upload_pool=upload_pool, pending_uploads=pending_uploads)
                     _record_job_outcome(next_job, None)
                 except ControlAbort as ca:
                     log_state(next_id, ca.signal)
@@ -4756,18 +5149,27 @@ def main():
                     _record_job_outcome(next_job, exc)
                     log_state(next_id, "failed")
                     abort_active_resources()
+                idle_since = time.monotonic()
                 continue
 
             # If this runner's IP is poisoned for a host and no other hosts are queued, yield immediately
             if poisoned_hosts:
                 break
 
-            # Free remainder-of-minute warm-tail
-            elapsed = time.monotonic() - RUNNER_START_TIME
-            rem = 60.0 - (elapsed % 60.0)
-            if rem < 8.0:
+            if (time.monotonic() - idle_since) >= WARM_STANDBY_SECONDS and not pending_uploads:
                 break
-            time.sleep(3.0)
+            time.sleep(1.0)
+
+        # Drain any in-flight background uploads before exiting / runner_goodbye
+        if pending_uploads:
+            log_state(JOB_ID, "draining_uploads", f"count={len(pending_uploads)}")
+            done_set, _ = concurrent.futures.wait(pending_uploads, timeout=1800.0)
+            for f in done_set:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+            pending_uploads.clear()
 
         log_state(JOB_ID, "finished")
 
@@ -4781,6 +5183,10 @@ def main():
         shutil.rmtree(f"/tmp/drivegrab/{JOB_ID}", ignore_errors=True)
         sys.exit(1)
     finally:
+        try:
+            upload_pool.shutdown(wait=True)
+        except Exception:
+            pass
         try:
             req = urllib.request.Request(
                 f"{WORKER_URL}/internal/runner_goodbye",

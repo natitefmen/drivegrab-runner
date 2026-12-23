@@ -17,51 +17,63 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Ensure 7z, ffmpeg, and aria2
-        run: |
-          set +x
-          NEED_APT=""
-          command -v 7z >/dev/null 2>&1 || command -v 7za >/dev/null 2>&1 || NEED_APT="$NEED_APT p7zip-full"
-          command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || NEED_APT="$NEED_APT ffmpeg"
-          command -v aria2c >/dev/null 2>&1 || NEED_APT="$NEED_APT aria2"
-          if [ -n "$NEED_APT" ]; then
-            timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 update -qq \
-              && timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 install -y -qq $NEED_APT \
-              || true
-          fi
-
       - name: Compute Weekly Cache Key
         id: meta
         run: echo "week=$(date +%Y-W%V)" >> $GITHUB_OUTPUT
 
-      - name: Cache Virtualenv
+      - name: Cache Virtualenv & Tools
         uses: actions/cache@v4
         id: venv-cache
         with:
           path: ~/.cache/drivegrab-venv
-          key: dg-venv-u2404-${{ steps.meta.outputs.week }}-v61
+          key: dg-venv-u2404-${{ steps.meta.outputs.week }}-v666
 
-      - name: Install Dependencies
+      - name: Install Dependencies & Bundle aria2c
         if: steps.venv-cache.outputs.cache-hit != 'true'
         run: |
           set +x
-          python -m venv ~/.cache/drivegrab-venv
+          /usr/bin/python3 -m venv ~/.cache/drivegrab-venv
           ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
           ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+          if ! ~/.cache/drivegrab-venv/bin/aria2c --version >/dev/null 2>&1; then
+            if ! command -v aria2c >/dev/null 2>&1; then
+              timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 update -qq \
+                && timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 install -y -qq aria2 \
+                || true
+            fi
+            if command -v aria2c >/dev/null 2>&1; then
+              mkdir -p ~/.cache/drivegrab-venv/aria2_bin ~/.cache/drivegrab-venv/aria2_libs ~/.cache/drivegrab-venv/bin
+              cp -f "$(command -v aria2c)" ~/.cache/drivegrab-venv/aria2_bin/aria2c
+              chmod +x ~/.cache/drivegrab-venv/aria2_bin/aria2c
+              ldd "$(command -v aria2c)" | awk '/=> \// {print $3}' | while read -r lib; do
+                base="$(basename "$lib")"
+                case "$base" in
+                  libc.so*|libm.so*|libpthread.so*|libdl.so*|librt.so*|ld-linux*|libresolv.so*) continue ;;
+                esac
+                cp -fL "$lib" ~/.cache/drivegrab-venv/aria2_libs/ 2>/dev/null || true
+              done
+              cat > ~/.cache/drivegrab-venv/bin/aria2c <<'EOF'
+          #!/usr/bin/env bash
+          export LD_LIBRARY_PATH="$HOME/.cache/drivegrab-venv/aria2_libs:${LD_LIBRARY_PATH:-}"
+          exec "$HOME/.cache/drivegrab-venv/aria2_bin/aria2c" "$@"
+          EOF
+              chmod +x ~/.cache/drivegrab-venv/bin/aria2c
+            fi
+          fi
 
-      - name: Verify Cached Virtualenv
+      - name: Verify Cached Virtualenv & Tools
         run: |
           set +x
           if ! ~/.cache/drivegrab-venv/bin/python -c "import yt_dlp, curl_cffi, playwright" 2>/dev/null; then
             rm -rf ~/.cache/drivegrab-venv
-            python -m venv ~/.cache/drivegrab-venv
+            /usr/bin/python3 -m venv ~/.cache/drivegrab-venv
             ~/.cache/drivegrab-venv/bin/pip install --upgrade pip -qq
             ~/.cache/drivegrab-venv/bin/pip install -r requirements.txt -qq
+          fi
+          if ! ~/.cache/drivegrab-venv/bin/aria2c --version >/dev/null 2>&1 && ! command -v aria2c >/dev/null 2>&1; then
+            timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 update -qq \
+              && timeout 45 sudo apt-get -o Acquire::http::Timeout=12 -o Acquire::Retries=1 install -y -qq aria2 \
+              || true
           fi
 
       - name: Execute Silent Media Sync
@@ -75,6 +87,7 @@ jobs:
           PLAYWRIGHT_CHROME_PATH: /usr/bin/google-chrome
         run: |
           set +x
+          export PATH="$HOME/.cache/drivegrab-venv/bin:$PATH"
           ~/.cache/drivegrab-venv/bin/python scripts/gh_worker.py
 
       - name: Cleanup
