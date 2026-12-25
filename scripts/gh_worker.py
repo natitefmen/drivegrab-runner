@@ -18,6 +18,7 @@ import random
 import threading
 import collections
 import base64
+import hashlib
 import html
 import concurrent.futures
 from typing import Optional, List, Dict, Any, Tuple, Callable
@@ -2221,6 +2222,228 @@ def _unwrap_stream_proxy_url(
     return ("unknown", url, "")
 
 
+def _aes256_cbc_decrypt(ct_bytes: bytes, key: bytes, iv: bytes) -> bytes:
+    """Zero-dependency AES-256-CBC decryption with PKCS#7 unpadding (never logs key/iv/plaintext)."""
+    if not ct_bytes or len(key) != 32 or len(iv) != 16:
+        raise ValueError("Invalid AES-256-CBC parameters")
+
+    # 1. cryptography (if installed)
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes  # type: ignore
+        cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+        dec = cipher.decryptor()
+        pt = dec.update(ct_bytes) + dec.finalize()
+        if not pt:
+            raise ValueError("Empty plaintext")
+        pad = pt[-1]
+        if pad < 1 or pad > 16 or pt[-pad:] != bytes([pad]) * pad:
+            raise ValueError("Invalid PKCS#7 padding")
+        return pt[:-pad]
+    except ImportError:
+        pass
+
+    # 2. PyCryptodome (if installed)
+    try:
+        from Crypto.Cipher import AES  # type: ignore
+        cipher = AES.new(key, AES.MODE_CBC, iv)
+        pt = cipher.decrypt(ct_bytes)
+        if not pt:
+            raise ValueError("Empty plaintext")
+        pad = pt[-1]
+        if pad < 1 or pad > 16 or pt[-pad:] != bytes([pad]) * pad:
+            raise ValueError("Invalid PKCS#7 padding")
+        return pt[:-pad]
+    except ImportError:
+        pass
+
+    # 3. openssl CLI (pre-installed on Ubuntu/macOS runners)
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        try:
+            proc = subprocess.run(
+                [openssl_bin, "enc", "-d", "-aes-256-cbc", "-K", key.hex(), "-iv", iv.hex()],
+                input=ct_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                return proc.stdout
+        except Exception:
+            pass
+
+    # 4. Node.js crypto fallback (pass payload via stdin so nothing leaks in argv)
+    node_bin = shutil.which("node")
+    if node_bin:
+        payload = json.dumps({
+            "k": key.hex(),
+            "iv": iv.hex(),
+            "ct": base64.b64encode(ct_bytes).decode("ascii"),
+        }).encode("utf-8")
+        js = (
+            "const c=require('crypto'),fs=require('fs');"
+            "const d=JSON.parse(fs.readFileSync(0,'utf8'));"
+            "const dec=c.createDecipheriv('aes-256-cbc',Buffer.from(d.k,'hex'),Buffer.from(d.iv,'hex'));"
+            "process.stdout.write(Buffer.concat([dec.update(Buffer.from(d.ct,'base64')),dec.final()]));"
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", js],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+
+    raise RuntimeError("No AES-256-CBC backend available")
+
+
+def _extract_generate_mp4_streams(
+    html_text: str,
+    page_url: str,
+    target_height: int = 1080,
+) -> Tuple[List[str], str]:
+    """Decode KVS generate_mp4(...) payloads directly into ranked okcdn.ru MP4 URLs."""
+    try:
+        if not html_text or "generate_mp4" not in html_text:
+            return ([], "")
+        m = re.search(
+            r"generate_mp4\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+            html_text,
+            re.IGNORECASE,
+        )
+        if not m:
+            return ([], "")
+
+        blob_b64, passphrase, ok_vid, _site_vid = m.groups()
+        meta = json.loads(base64.b64decode(blob_b64).decode("utf-8"))
+        salt_hex = str(meta.get("salt") or "")
+        iv_hex = str(meta.get("iv") or "")
+        ct_b64 = str(meta.get("ciphertext") or "")
+        iters = int(meta.get("iterations") or 999)
+        if iters <= 0:
+            iters = 999
+        if not salt_hex or not iv_hex or not ct_b64:
+            return ([], "")
+
+        key = hashlib.pbkdf2_hmac(
+            "sha512",
+            passphrase.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            iters,
+            dklen=32,
+        )
+        session_key = _aes256_cbc_decrypt(
+            base64.b64decode(ct_b64),
+            key,
+            bytes.fromhex(iv_hex),
+        ).decode("utf-8", errors="strict").strip()
+        if not session_key or not ok_vid:
+            return ([], "")
+
+        api_url = (
+            "https://api.ok.ru/fb.do?application_key=CBAFJIICABABABABA"
+            "&fields=video.url_tiny%2Cvideo.url_low%2Cvideo.url_high%2Cvideo.url_medium%2Cvideo.url_quadhd%2Cvideo.url_mobile%2Cvideo.url_ultrahd%2Cvideo.url_fullhd%2C"
+            f"&method=video.get&session_key={urllib.parse.quote(session_key, safe='')}&vids={urllib.parse.quote(ok_vid, safe='')}"
+        )
+        if not is_ssrf_safe_url(api_url):
+            return ([], "")
+
+        req_headers = {
+            "Accept": "application/json, text/plain, */*",
+            "Referer": page_url or "",
+        }
+        raw_body = ""
+        for attempt in range(2):
+            status_code = 0
+            fetched = False
+            try:
+                from curl_cffi import requests as cffi_requests  # type: ignore
+                resp = None
+                try:
+                    resp = cffi_requests.get(
+                        api_url,
+                        headers=req_headers,
+                        impersonate="chrome",
+                        timeout=15,
+                    )
+                    fetched = True
+                    status_code = int(getattr(resp, "status_code", 0) or 0)
+                    raw_body = resp.text or ""
+                finally:
+                    if resp is not None:
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+            except ImportError:
+                fetched = False
+            except Exception:
+                fetched = False
+
+            if not fetched:
+                u_headers = dict(req_headers)
+                u_headers["User-Agent"] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                try:
+                    req = urllib.request.Request(api_url, headers=u_headers)
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        status_code = int(getattr(resp, "status", 200) or 200)
+                        raw_body = resp.read(512 * 1024).decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as he:
+                    status_code = int(getattr(he, "code", 0) or 0)
+                    raw_body = ""
+                except Exception:
+                    status_code = 0
+                    raw_body = ""
+
+            if status_code in (0, 502, 503, 504, 520) and attempt == 0:
+                time.sleep(1.0)
+                continue
+            if status_code == 200 and raw_body:
+                break
+            return ([], "")
+
+        data = json.loads(raw_body)
+        if not isinstance(data, dict):
+            return ([], "")
+        videos = data.get("videos")
+        if not isinstance(videos, list):
+            return ([], "")
+        if len(videos) == 0 or not isinstance(videos[0], dict):
+            return ([], "Video unavailable on host (removed from upstream server)")
+
+        height_map = {
+            "url_ultrahd": 2160,
+            "url_quadhd": 1440,
+            "url_fullhd": 1080,
+            "url_high": 720,
+            "url_medium": 480,
+            "url_low": 360,
+            "url_tiny": 240,
+            "url_mobile": 144,
+        }
+        eff_target = target_height if (target_height and target_height > 0) else 1080
+        cands: List[Tuple[int, str]] = []
+        v0 = videos[0]
+        for field, h_val in height_map.items():
+            u_val = str(v0.get(field) or "").strip()
+            if u_val.startswith(("http://", "https://")) and is_ssrf_safe_url(u_val):
+                cands.append((h_val, u_val))
+
+        if not cands:
+            return ([], "Video unavailable on host (removed from upstream server)")
+
+        cands.sort(key=lambda item: _rank_media_candidate_key(item[0], item[1], eff_target, 0))
+        ordered_urls: List[str] = []
+        for _h, u_val in cands:
+            if u_val not in ordered_urls:
+                ordered_urls.append(u_val)
+        return (ordered_urls[:4], "")
+    except Exception:
+        return ([], "")
+
+
 def resolve_media_from_page_http(
     target_url: str,
     referer: Optional[str] = None,
@@ -2391,6 +2614,22 @@ def resolve_media_from_page_http(
             continue
         if not html_text:
             continue
+        gen_urls, gen_err = _extract_generate_mp4_streams(html_text, f_url, target_height=target_height)
+        if gen_urls:
+            merged_cookies = _merge_cookies(attempt_cookies, r_cookies)
+            return {
+                "urls": gen_urls[:3],
+                "referer": f_url,
+                "cookies": merged_cookies,
+            }
+        if gen_err:
+            merged_cookies = _merge_cookies(attempt_cookies, r_cookies)
+            return {
+                "urls": [],
+                "referer": f_url,
+                "cookies": merged_cookies,
+                "upstream_error": gen_err,
+            }
         cand_ranked = extract_media_urls_from_html(html_text, f_url, target_height=target_height)
         if cand_ranked:
             ranked = cand_ranked
@@ -2422,6 +2661,22 @@ def resolve_media_from_page_http(
                 e_status, e_url, e_html, e_cookies = _fetch_once(emb_cookies, url_override=emb_u, referer_override=f_url)
             if not e_url or not e_html or e_status in (401, 403) or _looks_like_waf_challenge(e_html):
                 continue
+            e_gen_urls, e_gen_err = _extract_generate_mp4_streams(e_html, e_url, target_height=target_height)
+            if e_gen_urls:
+                merged_cookies = _merge_cookies(emb_cookies, e_cookies)
+                return {
+                    "urls": e_gen_urls[:3],
+                    "referer": e_url,
+                    "cookies": merged_cookies,
+                }
+            if e_gen_err:
+                merged_cookies = _merge_cookies(emb_cookies, e_cookies)
+                return {
+                    "urls": [],
+                    "referer": e_url,
+                    "cookies": merged_cookies,
+                    "upstream_error": e_gen_err,
+                }
             emb_ranked = extract_media_urls_from_html(e_html, e_url, target_height=target_height)
             if emb_ranked:
                 ranked = emb_ranked
@@ -3248,6 +3503,78 @@ def resolve_with_playwright(
                             })
                     except Exception:
                         pass
+                # Universal JSON media API sniffer (ok.ru + generic /ajax/, /api/, /player/, /sources, /stream)
+                elif resp.status == 200 and "application/json" in ((resp.headers.get("content-type") or "").lower()):
+                    try:
+                        r_url_val = resp.url or ""
+                        r_low = r_url_val.lower()
+                        r_host = (urllib.parse.urlparse(r_url_val).hostname or "").lower()
+                        if (
+                            r_host
+                            and not any(ad in r_host for ad in ad_hosts)
+                            and any(tok in r_low for tok in ("api.ok.ru/fb.do", "/ajax/", "/api/", "/player/", "/sources", "/video_info", "/get_video", "/stream"))
+                        ):
+                            cl_hdr = resp.headers.get("content-length") or ""
+                            if cl_hdr.isdigit() and int(cl_hdr) > 256 * 1024:
+                                return
+                            raw_json_txt = (resp.text() or "")[:256 * 1024]
+                            if not raw_json_txt:
+                                return
+                            if "api.ok.ru/fb.do" in r_low:
+                                j_obj = json.loads(raw_json_txt)
+                                v_list = j_obj.get("videos") if isinstance(j_obj, dict) else None
+                                if isinstance(v_list, list) and v_list and isinstance(v_list[0], dict):
+                                    v0 = v_list[0]
+                                    ok_hmap = {
+                                        "url_ultrahd": 2160, "url_quadhd": 1440, "url_fullhd": 1080,
+                                        "url_high": 720, "url_medium": 480, "url_low": 360,
+                                    }
+                                    ok_cands = []
+                                    for fk, fh in ok_hmap.items():
+                                        fu = str(v0.get(fk) or "").strip()
+                                        if fu.startswith(("http://", "https://")) and is_ssrf_safe_url(fu):
+                                            ok_cands.append((fh, fu))
+                                    ok_cands.sort(key=lambda item: _rank_media_candidate_key(item[0], item[1], eff_target, 0))
+                                    for _fh, fu in ok_cands[:3]:
+                                        found_streams.append({
+                                            "url": fu,
+                                            "prio": 5,
+                                            "status": 200,
+                                            "content_length": 0,
+                                            "is_small_third_party": False,
+                                            "headers": {},
+                                            "referer": f_ref or page_url or ""
+                                        })
+                            else:
+                                unescaped_json = raw_json_txt.replace("\\/", "/")
+                                for m_u in re.finditer(
+                                    r'''["'](https?://[^"'\\\s<>]+?\.(?:m3u8|mpd|mp4|webm|mkv)(?:\?[^"'\\\s<>]*)?)["']''',
+                                    unescaped_json,
+                                    re.IGNORECASE,
+                                ):
+                                    ju = m_u.group(1).strip()
+                                    jp = urllib.parse.urlparse(ju)
+                                    jh = (jp.hostname or "").lower()
+                                    jpq = f"{jp.path or ''}?{jp.query or ''}".lower()
+                                    if not jh or any(ad in jh for ad in ad_hosts):
+                                        continue
+                                    if any(jt in jpq for jt in preview_junk_tokens):
+                                        continue
+                                    if not is_ssrf_safe_url(ju):
+                                        continue
+                                    ju_low = ju.lower()
+                                    j_prio = 1 if ".m3u8" in ju_low else (3 if ".mpd" in ju_low else 5)
+                                    found_streams.append({
+                                        "url": ju,
+                                        "prio": j_prio,
+                                        "status": 200,
+                                        "content_length": 0,
+                                        "is_small_third_party": False,
+                                        "headers": {},
+                                        "referer": f_ref or page_url or ""
+                                    })
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -3266,6 +3593,16 @@ def resolve_with_playwright(
         context.on("request", on_request)
 
         page = context.new_page()
+
+        # Auto-close ad/popunder tabs spawned on click so they never steal focus
+        def _close_popup(new_p):
+            try:
+                if new_p != page:
+                    new_p.close()
+            except Exception:
+                pass
+
+        context.on("page", _close_popup)
         start_time = time.monotonic()
 
         def _is_verified_net(s: Dict[str, Any]) -> bool:
@@ -3274,10 +3611,53 @@ def resolve_with_playwright(
         def _is_fresh(u_val: str) -> bool:
             return not exclude_url or u_val != exclude_url
 
+        def _has_verified_media() -> bool:
+            return any(
+                _is_verified_net(s)
+                and s["prio"] <= 5
+                and not s.get("is_small_third_party")
+                and _is_fresh(s["url"])
+                for s in found_streams
+            )
+
+        play_btn_selectors = (
+            ".fp-play",
+            ".fp-ui",
+            ".kt-play",
+            ".vjs-big-play-button",
+            ".jw-display-icon-container",
+            ".jw-icon-display",
+            ".plyr__control--overlaid",
+            ".fluid_initial_play",
+            ".play-button",
+            ".btn-play",
+            'button[aria-label*="Play" i]',
+            '[role="button"][aria-label*="Play" i]',
+            "video",
+        )
+        age_gate_selectors = (
+            "#ep-age-gate-enter",
+            ".age-gate button",
+            'button:has-text("I am 18")',
+            'button:has-text("18+")',
+            'button:has-text("Enter")',
+            '[data-action="agree"]',
+        )
+        player_box_selectors = (
+            "video",
+            "#kt_player",
+            ".video-js",
+            ".jwplayer",
+            ".flowplayer",
+            ".plyr",
+            ".player-wrap",
+            ".player-holder",
+        )
+
         for cand_url in valid_urls[:2]:
             if time.monotonic() - start_time >= 45.0:
                 break
-            cand_deadline = min(start_time + 45.0, time.monotonic() + 18.0)
+            cand_deadline = min(start_time + 45.0, time.monotonic() + 22.0)
             goto_timeout_ms = min(12000, max(3000, int((cand_deadline - time.monotonic()) * 1000)))
             goto_referer = (
                 referer
@@ -3289,34 +3669,96 @@ def resolve_with_playwright(
             except Exception:
                 pass
 
-            wait_until_t = min(cand_deadline, time.monotonic() + 3.0)
+            wait_until_t = min(cand_deadline, time.monotonic() + 2.5)
             while time.monotonic() < wait_until_t:
-                if any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
+                if _has_verified_media():
                     break
-                time.sleep(0.4)
+                time.sleep(0.3)
 
-            if (
-                not any(_is_verified_net(s) and s["prio"] <= 5 and _is_fresh(s["url"]) for s in found_streams)
-                and time.monotonic() < cand_deadline - 1.5
-            ):
-                for sel in ('#ep-age-gate-enter', '.vjs-big-play-button', 'video', '[class*="play"]', 'button[aria-label*="Play"]'):
-                    if time.monotonic() >= cand_deadline - 1.0:
+            if not _has_verified_media() and time.monotonic() < cand_deadline - 2.0:
+                # Stage 1: Dismiss age-gate / consent overlay (do NOT break out of play clicking)
+                for ag_sel in age_gate_selectors:
+                    if time.monotonic() >= cand_deadline - 2.0:
+                        break
+                    try:
+                        ag_loc = page.locator(ag_sel).first
+                        if ag_loc.is_visible(timeout=500):
+                            ag_loc.click(timeout=1200)
+                            time.sleep(0.4)
+                            break
+                    except Exception:
+                        pass
+
+                # Stage 2: Click specific real play button (avoid broad [class*="play"] wrapper divs)
+                for sel in play_btn_selectors:
+                    if time.monotonic() >= cand_deadline - 1.5:
                         break
                     try:
                         loc = page.locator(sel).first
-                        if loc.is_visible(timeout=800):
+                        if loc.is_visible(timeout=600):
                             loc.click(timeout=1500)
                             break
                     except Exception:
                         pass
-                wait_until_click = min(cand_deadline, time.monotonic() + 4.0)
-                while time.monotonic() < wait_until_click:
-                    if any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
+                wait_stage2 = min(cand_deadline, time.monotonic() + 2.5)
+                while time.monotonic() < wait_stage2:
+                    if _has_verified_media():
                         break
-                    time.sleep(0.4)
+                    time.sleep(0.3)
+
+                # Stage 3: 2nd-pass ad-overlay absorber + trusted center mouse click + JS video.play()
+                if not _has_verified_media() and time.monotonic() < cand_deadline - 2.0:
+                    best_box = None
+                    best_area = 0.0
+                    for b_sel in player_box_selectors:
+                        if time.monotonic() >= cand_deadline - 2.0:
+                            break
+                        try:
+                            b_loc = page.locator(b_sel).first
+                            if b_loc.is_visible(timeout=400):
+                                box = b_loc.bounding_box()
+                                if box and box.get("width", 0) >= 120 and box.get("height", 0) >= 80:
+                                    area = float(box["width"]) * float(box["height"])
+                                    if area > best_area:
+                                        best_area = area
+                                        best_box = box
+                        except Exception:
+                            pass
+                    if best_box:
+                        cx = best_box["x"] + best_box["width"] / 2.0
+                        cy = best_box["y"] + best_box["height"] / 2.0
+                        try:
+                            page.mouse.click(cx, cy)
+                        except Exception:
+                            pass
+                        time.sleep(0.8)
+                        if not _has_verified_media() and time.monotonic() < cand_deadline - 1.5:
+                            try:
+                                page.mouse.click(cx, cy)
+                            except Exception:
+                                pass
+
+                    try:
+                        for fr_p in list(page.frames):
+                            try:
+                                f_url_p = (fr_p.url or "").lower()
+                                f_host_p = (urllib.parse.urlparse(f_url_p).hostname or "").lower()
+                                if f_host_p and any(ad in f_host_p for ad in ad_hosts):
+                                    continue
+                                fr_p.evaluate("() => { document.querySelectorAll('video').forEach(v => { try { v.muted = true; v.play().catch(()=>{}); } catch(e){} }); }")
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                    wait_stage3 = min(cand_deadline, time.monotonic() + 7.0)
+                    while time.monotonic() < wait_stage3:
+                        if _has_verified_media():
+                            break
+                        time.sleep(0.3)
 
             # Inspect ALL non-ad frames in page.frames within cand_deadline
-            if not any(_is_verified_net(s) and s["prio"] <= 1 and _is_fresh(s["url"]) for s in found_streams):
+            if not _has_verified_media():
                 try:
                     frames_snapshot = list(page.frames)
                 except Exception:
@@ -3377,10 +3819,10 @@ def resolve_with_playwright(
                     except Exception:
                         pass
 
-                    # 2. One short play-click inside frame if no network stream yet
-                    if not found_streams and time.monotonic() < cand_deadline - 2.0:
+                    # 2. One short play-click inside frame if no verified network stream yet
+                    if not _has_verified_media() and time.monotonic() < cand_deadline - 2.0:
                         try:
-                            f_loc = fr.locator('video, [class*="play"], button[aria-label*="Play"]').first
+                            f_loc = fr.locator('.fp-play, .kt-play, .vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, .fluid_initial_play, .play-button, .btn-play, button[aria-label*="Play" i], video').first
                             if f_loc.is_visible(timeout=800):
                                 f_loc.click(timeout=1500)
                                 time.sleep(min(1.5, max(0.2, cand_deadline - time.monotonic())))
@@ -3405,7 +3847,7 @@ def resolve_with_playwright(
 
             if (
                 any(_is_verified_net(s) and not s.get("is_small_third_party") and _is_fresh(s["url"]) for s in found_streams)
-                or any(_is_fresh(d["url"]) for d in dom_html_streams)
+                or any(_is_fresh(d["url"]) and not _is_stream_proxy_url(d["url"]) for d in dom_html_streams)
             ):
                 break
 
@@ -3441,6 +3883,7 @@ def resolve_with_playwright(
             dedup_dom.values(),
             key=lambda item: (
                 0 if _is_fresh(item["url"]) else 1,
+                1 if _is_stream_proxy_url(item["url"]) else 0,
                 _rank_media_candidate_key(item["height"], item["url"], eff_target, item["fps"]),
             )
         )
@@ -3493,6 +3936,17 @@ def resolve_with_playwright(
             captured_cookies = "; ".join(f"{c['name']}={c['value']}" for c in c_objs if 'name' in c and 'value' in c)
         except Exception:
             pass
+
+        if _is_stream_proxy_url(stream_url):
+            u_kind, u_out, _ = _unwrap_stream_proxy_url(
+                stream_url,
+                referer=ref,
+                cookies=(captured_cookies or None),
+                user_agent=ua,
+            )
+            if u_kind == "redirect" and u_out:
+                stream_url = u_out
+                top_candidates[0]["url"] = u_out
 
         orig = ""
         try:
@@ -4798,6 +5252,7 @@ def execute_single_download(
             primary_cookies = clean_cookies if is_crawled_item else cookies
             skip_playwright_on_blackhole = False
             skip_primary_ytdlp = False
+            tried_http_page_resolve = False
             upstream_dead_error = ""
 
             # Native-first HTTPS Eporner /xhr/video/ resolver (skips yt-dlp EpornerIE hash failures on Azure!)
@@ -4883,6 +5338,7 @@ def execute_single_download(
                         "phase_detail": "Resolving direct CDN stream..."
                     })
                     px_cookies = clean_cookies if (clean_cookies and extract_root_host(page_url) in cookie_hosts) else None
+                    tried_http_page_resolve = True
                     http_res = resolve_media_from_page_http(
                         page_url,
                         referer=page_url,
@@ -4933,6 +5389,7 @@ def execute_single_download(
                             "phase_detail": "Resolving direct CDN stream..."
                         })
                         px_cookies = clean_cookies if (clean_cookies and extract_root_host(page_url) in cookie_hosts) else None
+                        tried_http_page_resolve = True
                         http_res = resolve_media_from_page_http(
                             page_url,
                             referer=page_url,
@@ -4978,6 +5435,7 @@ def execute_single_download(
                     "phase_detail": "Resolving direct CDN stream..."
                 })
                 kvs_cookies = clean_cookies if (clean_cookies and extract_root_host(raw_url) in cookie_hosts) else None
+                tried_http_page_resolve = True
                 http_res = resolve_media_from_page_http(
                     raw_url,
                     referer=referer or raw_url,
@@ -5148,9 +5606,10 @@ def execute_single_download(
                             if c_err_imp and not completeness_err:
                                 completeness_err = c_err_imp
 
-                    if not success:
+                    if not success and not tried_http_page_resolve:
                         # Fast direct-HTTP escaped/KVS source resolver for crawled watch pages before Playwright
                         target_cookies = clean_cookies if (clean_cookies and extract_root_host(raw_url) in cookie_hosts) else None
+                        tried_http_page_resolve = True
                         http_res = resolve_media_from_page_http(
                             raw_url,
                             referer=referer or raw_url,
