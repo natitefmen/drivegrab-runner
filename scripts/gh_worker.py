@@ -31,8 +31,8 @@ GDRIVE_CLIENT_ID = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
 GDRIVE_CLIENT_SECRET = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
 GDRIVE_REFRESH_TOKEN = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
 
-CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB default (128 MiB for >=256 MiB files; exact multiple of 256 KiB)
-UPLOAD_STREAM_BLOCK_SIZE = 2 * 1024 * 1024  # 2 MiB streaming block size
+CHUNK_SIZE = 64 * 1024 * 1024  # 64 MiB default (128/256 MiB fallback; exact multiple of 256 KiB)
+UPLOAD_STREAM_BLOCK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming block size
 RUNNER_START_TIME = time.monotonic()
 
 _CURRENT_SUBPROC: Optional[subprocess.Popen] = None
@@ -387,7 +387,7 @@ class GoogleDriveUploader:
 
     @staticmethod
     def select_chunk_size(file_size: int) -> int:
-        return (128 * 1024 * 1024) if file_size >= (256 * 1024 * 1024) else (64 * 1024 * 1024)
+        return (256 * 1024 * 1024) if file_size >= (256 * 1024 * 1024) else (128 * 1024 * 1024)
 
     def initiate_resumable_session(self, filename: str, folder_id: str, content_type: str, file_size: int, job_id: str) -> str:
         url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size"
@@ -467,7 +467,7 @@ class GoogleDriveUploader:
         try:
             if conn.sock:
                 conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
+                conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
         except Exception:
             pass
         return conn
@@ -500,6 +500,212 @@ class GoogleDriveUploader:
         if resp.status in (404, 410):
             return ("expired", None)
         raise RuntimeError(f"Drive offset query failed (HTTP {resp.status})")
+
+    @staticmethod
+    def _parse_curl_size_bytes(tok: str) -> float:
+        s = (tok or "").strip()
+        if not s or s == "--":
+            return 0.0
+        m = re.match(r'^(\d+(?:\.\d+)?)([kKmMgGtT]?)$', s)
+        if not m:
+            return 0.0
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        mult = {"": 1.0, "k": 1024.0, "m": 1024.0 ** 2, "g": 1024.0 ** 3, "t": 1024.0 ** 4}.get(unit, 1.0)
+        return val * mult
+
+    _CURL_HTTP2_CACHE: Dict[str, bool] = {}
+
+    @classmethod
+    def _curl_supports_http2(cls, curl_bin: str) -> bool:
+        if curl_bin in cls._CURL_HTTP2_CACHE:
+            return cls._CURL_HTTP2_CACHE[curl_bin]
+        supported = False
+        try:
+            proc = subprocess.run(
+                [curl_bin, "-V"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            out_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+            supported = "HTTP2" in out_txt
+        except Exception:
+            supported = False
+        cls._CURL_HTTP2_CACHE[curl_bin] = supported
+        return supported
+
+    def _upload_via_curl_http2(
+        self,
+        file_path: str,
+        upload_uri: str,
+        parsed_uri: urllib.parse.ParseResult,
+        token: str,
+        content_type: str,
+        file_size: int,
+        job_id: str,
+        prog_lock: Optional[threading.Lock] = None,
+        prog_state: Optional[Dict[str, Any]] = None,
+        abort_holder: Optional[List[Optional[BaseException]]] = None,
+        on_progress=None,
+    ) -> Optional[Dict[str, Any]]:
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            return None
+
+        cmd: List[str] = [curl_bin]
+        if parsed_uri.scheme == "https" and self._curl_supports_http2(curl_bin):
+            cmd.append("--http2")
+        cmd.extend([
+            "--tcp-nodelay",
+            "--progress-meter",
+            "--show-error",
+            "-X", "PUT",
+            "-T", file_path,
+        ])
+        if token:
+            cmd.extend(["-H", f"Authorization: Bearer {token}"])
+        cmd.extend([
+            "-H", f"Content-Type: {content_type}",
+            "-H", f"Content-Range: bytes 0-{file_size - 1}/{file_size}",
+            "-H", "Expect:",
+            "-w", "\nDG_HTTP_CODE:%{http_code}\n",
+            upload_uri,
+        ])
+
+        local_abort: List[Optional[BaseException]] = [None]
+        stdout_chunks: List[bytes] = []
+        last_direct_prog_t = [0.0]
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except Exception:
+            return None
+
+        def _read_stdout():
+            try:
+                if proc.stdout is not None:
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        stdout_chunks.append(chunk)
+            except Exception:
+                pass
+
+        def _read_stderr():
+            buf = ""
+            try:
+                if proc.stderr is None:
+                    return
+                while True:
+                    chunk = proc.stderr.read(512)
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    parts_lines = re.split(r'[\r\n]+', buf)
+                    buf = parts_lines.pop() if parts_lines else ""
+                    for line in parts_lines:
+                        parts = line.split()
+                        if len(parts) >= 12 and parts[0].isdigit():
+                            pct_tot = float(parts[0])
+                            pct_xfer = float(parts[4]) if parts[4].isdigit() else 0.0
+                            pct = max(pct_tot, pct_xfer)
+                            xferd_bytes = int(self._parse_curl_size_bytes(parts[5]))
+                            uploaded_b = max(0, min(file_size, max(xferd_bytes, int((pct / 100.0) * file_size))))
+                            if prog_lock is not None and prog_state is not None:
+                                with prog_lock:
+                                    if uploaded_b > int(prog_state.get("uploaded", 0)):
+                                        prog_state["uploaded"] = uploaded_b
+                            elif on_progress is not None:
+                                now_m = time.monotonic()
+                                if now_m - last_direct_prog_t[0] >= 0.5:
+                                    spd_bps = self._parse_curl_size_bytes(parts[11]) or self._parse_curl_size_bytes(parts[7])
+                                    if spd_bps >= 1024 * 1024:
+                                        spd_text = f"{(spd_bps / (1024 * 1024)):.1f} MB/s"
+                                    elif spd_bps > 0:
+                                        spd_text = f"{(spd_bps / 1024):.0f} KB/s"
+                                    else:
+                                        spd_text = ""
+                                    try:
+                                        try:
+                                            on_progress(min(99.0, pct), uploaded_b, file_size, spd_text)
+                                        except TypeError:
+                                            on_progress(min(99.0, pct), uploaded_b, file_size)
+                                        last_direct_prog_t[0] = now_m
+                                    except ControlAbort as ca:
+                                        local_abort[0] = ca
+                                        break
+                                    except Exception:
+                                        pass
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_read_stdout, daemon=True)
+        t_err = threading.Thread(target=_read_stderr, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        deadline = time.monotonic() + max(300.0, file_size / (64 * 1024))
+        timed_out = False
+        try:
+            while proc.poll() is None:
+                ext_abort = abort_holder[0] if (abort_holder is not None) else None
+                if ext_abort is not None or local_abort[0] is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    raise (ext_abort or local_abort[0])  # type: ignore[misc]
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                    break
+                time.sleep(0.15)
+        finally:
+            t_out.join(timeout=5.0)
+            t_err.join(timeout=5.0)
+
+        ext_abort = abort_holder[0] if (abort_holder is not None) else None
+        if ext_abort is not None:
+            raise ext_abort
+        if local_abort[0] is not None:
+            raise local_abort[0]
+        if timed_out or proc.returncode != 0:
+            return None
+
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        m_code = re.search(r'(?:\r?\n)?DG_HTTP_CODE:(\d+)\s*$', stdout_text)
+        if not m_code:
+            return None
+        http_code = int(m_code.group(1))
+        body_text = stdout_text[:m_code.start()].strip()
+        if http_code in (200, 201):
+            if not body_text:
+                return {}
+            try:
+                parsed_json = json.loads(body_text)
+                return parsed_json if isinstance(parsed_json, dict) else {}
+            except Exception:
+                return None
+        return None
 
     def upload_file(
         self,
@@ -610,6 +816,53 @@ class GoogleDriveUploader:
                 conn = None
 
         try:
+            if chunk_size_override is None and shutil.which("curl"):
+                curl_token = self.get_access_token()
+                curl_res = self._upload_via_curl_http2(
+                    file_path, upload_uri, parsed_uri, curl_token, content_type, file_size, job_id,
+                    prog_lock=prog_lock, prog_state=prog_state, abort_holder=abort_holder,
+                )
+                if curl_res is not None:
+                    with prog_lock:
+                        prog_state["uploaded"] = file_size
+                    _CURRENT_SESSION_URL = None
+                    return curl_res
+                try:
+                    token = self.get_access_token()
+                    conn = self._open_conn(parsed_uri)
+                    q_status, q_val = self._query_resumable_offset(conn, path_and_query, token, file_size)
+                    if q_status == "unauthorized":
+                        _close_conn()
+                        token = self.get_access_token(force_refresh=True)
+                        conn = self._open_conn(parsed_uri)
+                        q_status, q_val = self._query_resumable_offset(conn, path_and_query, token, file_size)
+                    if q_status == "done":
+                        with prog_lock:
+                            prog_state["uploaded"] = file_size
+                        _CURRENT_SESSION_URL = None
+                        return q_val
+                    if q_status == "resume":
+                        offset = int(q_val)
+                        with prog_lock:
+                            prog_state["uploaded"] = offset
+                    elif q_status == "expired":
+                        _close_conn()
+                        if session_restarts < max_session_restarts:
+                            session_restarts += 1
+                            upload_uri, parsed_uri, path_and_query = self._start_resumable_session(
+                                filename, folder_id, content_type, file_size, job_id
+                            )
+                            _CURRENT_SESSION_URL = upload_uri
+                            offset = 0
+                            with prog_lock:
+                                prog_state["uploaded"] = 0
+                        else:
+                            raise RuntimeError("Drive upload session expired during recovery")
+                except (ControlAbort, RuntimeError):
+                    raise
+                except Exception:
+                    _close_conn()
+
             with open(file_path, "rb") as f:
                 while offset < file_size:
                     if abort_holder[0] is not None:
@@ -1449,6 +1702,16 @@ def _run_ytdlp_with_speed_ladder(
             return True, err_text, ""
         if reason:
             completeness_err = reason
+        # Skip wasted single-connection retry when the server returned a tiny "error" / HTML body
+        tiny_files = [f for f in pathlib.Path(job_dir).rglob("*") if f.is_file()]
+        if tiny_files and all(f.stat().st_size < 1024 for f in tiny_files):
+            try:
+                sample_text = tiny_files[0].read_bytes()[:512].decode("utf-8", errors="replace").strip().lower()
+                if sample_text == "error" or sample_text.startswith(("<html", "<!doctype", "<?xml")):
+                    _clear_job_dir(job_dir)
+                    return False, err_text, "Host returned 'error' instead of media"
+            except Exception:
+                pass
         _clear_job_dir(job_dir)
         if "--downloader" in cmd_used:
             log_state(job_id, "retry_single_connection")
@@ -1811,6 +2074,153 @@ def extract_media_urls_from_html(
     return [(h, u) for h, _fps, u in ranked]
 
 
+def _is_stream_proxy_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        path_low = (urllib.parse.urlparse(url).path or "").lower()
+    except Exception:
+        return False
+    if any(tok in path_low for tok in ("/get_stream/", "/get_file/", "/get_video/", "remote_control.php")):
+        return True
+    return path_low.endswith(".php")
+
+
+def _unwrap_stream_proxy_url(
+    url: str,
+    referer: str = "",
+    cookies: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    if not url or not is_ssrf_safe_url(url):
+        return ("unknown", url, "")
+
+    req_headers: Dict[str, str] = {
+        "Range": "bytes=0-0",
+        "Accept": "*/*",
+        "Sec-Fetch-Dest": "video",
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "same-origin",
+    }
+    if referer:
+        req_headers["Referer"] = referer
+    if cookies:
+        req_headers["Cookie"] = cookies
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    for attempt in range(2):
+        status = 0
+        location = ""
+        ct_hdr = ""
+        body_bytes = b""
+        fetched = False
+
+        try:
+            from curl_cffi import requests as cffi_requests  # type: ignore
+            resp = None
+            try:
+                resp = cffi_requests.get(
+                    url,
+                    headers=req_headers,
+                    impersonate="chrome",
+                    timeout=15,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                fetched = True
+                status = int(getattr(resp, "status_code", 0) or 0)
+                hdrs = getattr(resp, "headers", None) or {}
+                location = str(hdrs.get("location") or hdrs.get("Location") or "")
+                ct_hdr = str(hdrs.get("content-type") or hdrs.get("Content-Type") or "")
+                ct_low_tmp = ct_hdr.split(";", 1)[0].strip().lower()
+                if status in (200, 206) and ct_low_tmp in ("text/html", "text/plain", ""):
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=256):
+                        if not chunk:
+                            continue
+                        rem = 512 - len(buf)
+                        if rem <= 0:
+                            break
+                        buf.extend(chunk[:rem])
+                        if len(buf) >= 512:
+                            break
+                    body_bytes = bytes(buf)
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+        except ImportError:
+            fetched = False
+        except Exception:
+            fetched = False
+
+        if not fetched:
+            ua = (
+                user_agent
+                if (user_agent and "Mozilla" in user_agent and "Mobile" not in user_agent)
+                else "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            u_headers = dict(req_headers)
+            u_headers["User-Agent"] = ua
+            opener = urllib.request.build_opener(_NoRedirectHandler())
+            req = urllib.request.Request(url, headers=u_headers)
+            try:
+                with opener.open(req, timeout=15) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
+                    location = resp.headers.get("Location") or ""
+                    ct_hdr = resp.headers.get("Content-Type") or ""
+                    ct_low_tmp = ct_hdr.split(";", 1)[0].strip().lower()
+                    if status in (200, 206) and ct_low_tmp in ("text/html", "text/plain", ""):
+                        body_bytes = resp.read(512)
+            except urllib.error.HTTPError as he:
+                status = int(getattr(he, "code", 0) or 0)
+                location = (he.headers.get("Location") if getattr(he, "headers", None) else "") or ""
+                ct_hdr = (he.headers.get("Content-Type") if getattr(he, "headers", None) else "") or ""
+                try:
+                    ct_low_tmp = ct_hdr.split(";", 1)[0].strip().lower()
+                    if status in (200, 206) and ct_low_tmp in ("text/html", "text/plain", ""):
+                        body_bytes = he.read(512)
+                except Exception:
+                    pass
+            except Exception:
+                status = 0
+
+        if status in (0, 520, 502, 503, 504) and attempt == 0:
+            time.sleep(1.5)
+            continue
+
+        if status in (301, 302, 303, 307, 308) and location:
+            loc_url = urllib.parse.urljoin(url, location.strip())
+            if not loc_url.startswith(("http://", "https://")) or not is_ssrf_safe_url(loc_url):
+                return ("unknown", url, "")
+            loc_path_low = (urllib.parse.urlparse(loc_url).path or "").lower()
+            if any(bad in loc_path_low for bad in ("/login", "/signin", "/register", "/404", "/error")):
+                return ("rejected", "", "Redirected to login/error page")
+            return ("redirect", loc_url, "")
+
+        ct_low = ct_hdr.split(";", 1)[0].strip().lower()
+        if status in (200, 206):
+            if any(tok in ct_low for tok in ("video/", "application/octet-stream", "audio/", "mpegurl", "mp2t")):
+                return ("direct", url, "")
+            if ct_low in ("text/html", "text/plain", ""):
+                body_text = body_bytes.decode("utf-8", errors="replace").strip()
+                if len(body_bytes) <= 256 and (not body_text or "error" in body_text.lower()):
+                    return ("dead", "", "Video unavailable on host (upstream server returned 'error')")
+            return ("unknown", url, "")
+
+        if status in (403, 404, 410):
+            return ("rejected", "", f"HTTP {status}")
+
+        return ("unknown", url, "")
+
+    return ("unknown", url, "")
+
+
 def resolve_media_from_page_http(
     target_url: str,
     referer: Optional[str] = None,
@@ -1972,6 +2382,9 @@ def resolve_media_from_page_http(
 
     for attempt_cookies in attempts:
         status_code, f_url, html_text, r_cookies = _fetch_once(attempt_cookies)
+        if status_code in (0, 520, 502, 503, 504) or (status_code == 200 and not html_text):
+            time.sleep(1.5)
+            status_code, f_url, html_text, r_cookies = _fetch_once(attempt_cookies)
         if not f_url or not is_ssrf_safe_url(f_url):
             continue
         if status_code in (401, 403) or _looks_like_waf_challenge(html_text):
@@ -2004,6 +2417,9 @@ def resolve_media_from_page_http(
         for emb_u in embed_candidates[:2]:
             emb_cookies = _merge_cookies(attempt_cookies, r_cookies) or None
             e_status, e_url, e_html, e_cookies = _fetch_once(emb_cookies, url_override=emb_u, referer_override=f_url)
+            if e_status in (0, 520, 502, 503, 504):
+                time.sleep(1.5)
+                e_status, e_url, e_html, e_cookies = _fetch_once(emb_cookies, url_override=emb_u, referer_override=f_url)
             if not e_url or not e_html or e_status in (401, 403) or _looks_like_waf_challenge(e_html):
                 continue
             emb_ranked = extract_media_urls_from_html(e_html, e_url, target_height=target_height)
@@ -2024,16 +2440,62 @@ def resolve_media_from_page_http(
         if u not in all_urls:
             all_urls.append(u)
     non_excluded = [u for u in all_urls if not exclude_url or u != exclude_url]
-    urls = (non_excluded if non_excluded else all_urls)[:3]
-    if not urls:
+    cand_pool = (non_excluded if non_excluded else all_urls)[:4]
+    if not cand_pool:
         return None
 
     merged_cookies = _merge_cookies(used_cookie_base, resp_cookie_pairs)
-    return {
-        "urls": urls,
-        "referer": final_url,
-        "cookies": merged_cookies,
-    }
+    resolved_urls: List[str] = []
+    dead_count = 0
+    dead_reason = ""
+    for u in cand_pool:
+        if _is_stream_proxy_url(u):
+            kind, out_u, reason = _unwrap_stream_proxy_url(
+                u,
+                referer=final_url,
+                cookies=(merged_cookies or None),
+                user_agent=user_agent,
+            )
+            if kind == "redirect" and out_u:
+                if out_u not in resolved_urls:
+                    resolved_urls.append(out_u)
+                if len(resolved_urls) >= 2:
+                    break
+            elif kind == "direct":
+                if u not in resolved_urls:
+                    resolved_urls.append(u)
+                if len(resolved_urls) >= 2:
+                    break
+            elif kind == "dead":
+                dead_count += 1
+                dead_reason = reason or dead_reason
+                if not resolved_urls and dead_count >= 2:
+                    break
+            elif kind == "rejected":
+                continue
+            else:
+                if u not in resolved_urls:
+                    resolved_urls.append(u)
+        else:
+            if u not in resolved_urls:
+                resolved_urls.append(u)
+            if len(resolved_urls) >= 3:
+                break
+
+    if resolved_urls:
+        return {
+            "urls": resolved_urls[:3],
+            "referer": final_url,
+            "cookies": merged_cookies,
+        }
+    if dead_reason:
+        return {
+            "urls": [],
+            "referer": final_url,
+            "cookies": merged_cookies,
+            "upstream_error": dead_reason,
+        }
+    return None
 
 
 def _extract_eporner_video_id(url: str) -> str:
@@ -4335,6 +4797,8 @@ def execute_single_download(
             primary_ref = None if is_eporner_page else referer
             primary_cookies = clean_cookies if is_crawled_item else cookies
             skip_playwright_on_blackhole = False
+            skip_primary_ytdlp = False
+            upstream_dead_error = ""
 
             # Native-first HTTPS Eporner /xhr/video/ resolver (skips yt-dlp EpornerIE hash failures on Azure!)
             ep_direct_timed_out = False
@@ -4410,7 +4874,148 @@ def execute_single_download(
                         elif err_rel:
                             fallback_stderr += f"\n{err_rel}"
 
-            if not success and not (is_eporner_page and ep_direct_timed_out):
+            # Fast-path single sniffed stream-proxy URLs (unwrap 302 or skip IP-bound phone md5= URLs)
+            if not success and not is_crawled_item and _is_stream_proxy_url(raw_url):
+                if "/get_stream/" in parsed_raw_path and "md5=" in raw_url.lower() and page_url and page_url != raw_url:
+                    skip_primary_ytdlp = True
+                    log_state(job_id, "proxy_page_fastpath")
+                    call_api(f"/internal/update/{job_id}", {
+                        "phase_detail": "Resolving direct CDN stream..."
+                    })
+                    px_cookies = clean_cookies if (clean_cookies and extract_root_host(page_url) in cookie_hosts) else None
+                    http_res = resolve_media_from_page_http(
+                        page_url,
+                        referer=page_url,
+                        cookies=px_cookies,
+                        user_agent=user_agent,
+                        target_height=effective_target_height,
+                        exclude_url=raw_url,
+                    )
+                    if http_res and http_res.get("urls"):
+                        for cand_u in http_res["urls"][:2]:
+                            _clear_job_dir(job_dir)
+                            ok_px, err_px, c_err_px = _run_ytdlp_with_speed_ladder(
+                                cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                                target_height=effective_target_height,
+                                user_agent=None,
+                                referer=http_res["referer"],
+                                cookies=(http_res.get("cookies") or None),
+                                impersonate="chrome",
+                                timeout_sec=900.0,
+                                initial_phase_detail="Downloading direct CDN stream...",
+                                expected_size_bytes=0,
+                                expected_duration_sec=expected_duration_sec,
+                                enforce_expected_size=False,
+                                root_host=root_host
+                            )
+                            if ok_px:
+                                success = True
+                                break
+                            if err_px:
+                                primary_stderr = err_px if not primary_stderr else f"{primary_stderr}\n{err_px}"
+                            if c_err_px and not completeness_err:
+                                completeness_err = c_err_px
+                    elif http_res and http_res.get("upstream_error"):
+                        upstream_dead_error = http_res["upstream_error"]
+                else:
+                    px_kind, px_out_u, px_reason = _unwrap_stream_proxy_url(
+                        raw_url,
+                        referer=(referer or page_url or ""),
+                        cookies=(clean_cookies or cookies),
+                        user_agent=user_agent,
+                    )
+                    if px_kind == "redirect" and px_out_u:
+                        raw_url = px_out_u
+                    elif px_kind in ("dead", "rejected") and page_url and page_url != raw_url:
+                        skip_primary_ytdlp = True
+                        log_state(job_id, "proxy_page_fastpath")
+                        call_api(f"/internal/update/{job_id}", {
+                            "phase_detail": "Resolving direct CDN stream..."
+                        })
+                        px_cookies = clean_cookies if (clean_cookies and extract_root_host(page_url) in cookie_hosts) else None
+                        http_res = resolve_media_from_page_http(
+                            page_url,
+                            referer=page_url,
+                            cookies=px_cookies,
+                            user_agent=user_agent,
+                            target_height=effective_target_height,
+                            exclude_url=raw_url,
+                        )
+                        if http_res and http_res.get("urls"):
+                            for cand_u in http_res["urls"][:2]:
+                                _clear_job_dir(job_dir)
+                                ok_px, err_px, c_err_px = _run_ytdlp_with_speed_ladder(
+                                    cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                                    target_height=effective_target_height,
+                                    user_agent=None,
+                                    referer=http_res["referer"],
+                                    cookies=(http_res.get("cookies") or None),
+                                    impersonate="chrome",
+                                    timeout_sec=900.0,
+                                    initial_phase_detail="Downloading direct CDN stream...",
+                                    expected_size_bytes=0,
+                                    expected_duration_sec=expected_duration_sec,
+                                    enforce_expected_size=False,
+                                    root_host=root_host
+                                )
+                                if ok_px:
+                                    success = True
+                                    break
+                                if err_px:
+                                    primary_stderr = err_px if not primary_stderr else f"{primary_stderr}\n{err_px}"
+                                if c_err_px and not completeness_err:
+                                    completeness_err = c_err_px
+                        elif http_res and http_res.get("upstream_error"):
+                            upstream_dead_error = http_res["upstream_error"]
+                    elif px_kind == "dead":
+                        skip_primary_ytdlp = True
+                        upstream_dead_error = px_reason
+
+            # Fast-path crawled/batch watch pages for real4kporn.com (skip generic yt-dlp & unwrap 302 -> CDN)
+            if not success and is_crawled_item and "real4kporn.com" in root_host:
+                log_state(job_id, "kvs_http_primary")
+                call_api(f"/internal/update/{job_id}", {
+                    "phase_detail": "Resolving direct CDN stream..."
+                })
+                kvs_cookies = clean_cookies if (clean_cookies and extract_root_host(raw_url) in cookie_hosts) else None
+                http_res = resolve_media_from_page_http(
+                    raw_url,
+                    referer=referer or raw_url,
+                    cookies=kvs_cookies,
+                    user_agent=user_agent,
+                    target_height=effective_target_height,
+                    exclude_url="",
+                )
+                if http_res and http_res.get("urls"):
+                    skip_primary_ytdlp = True
+                    for cand_u in http_res["urls"][:2]:
+                        _clear_job_dir(job_dir)
+                        ok_kv, err_kv, c_err_kv = _run_ytdlp_with_speed_ladder(
+                            cand_u, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
+                            target_height=effective_target_height,
+                            user_agent=None,
+                            referer=http_res["referer"],
+                            cookies=(http_res.get("cookies") or None),
+                            impersonate="chrome",
+                            timeout_sec=900.0,
+                            initial_phase_detail="Downloading direct CDN stream...",
+                            expected_size_bytes=expected_size_bytes,
+                            expected_duration_sec=expected_duration_sec,
+                            enforce_expected_size=False,
+                            root_host=root_host
+                        )
+                        if ok_kv:
+                            success = True
+                            break
+                        if err_kv:
+                            primary_stderr = err_kv if not primary_stderr else f"{primary_stderr}\n{err_kv}"
+                        if c_err_kv and not completeness_err:
+                            completeness_err = c_err_kv
+                elif http_res and http_res.get("upstream_error"):
+                    upstream_dead_error = http_res["upstream_error"]
+                    skip_primary_ytdlp = True
+
+            if not success and not skip_primary_ytdlp and not (is_eporner_page and ep_direct_timed_out):
                 success, yt_err, c_err_primary = _run_ytdlp_with_speed_ladder(
                     raw_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
                     target_height=target_height, user_agent=primary_ua, referer=primary_ref, cookies=primary_cookies,
@@ -4585,6 +5190,8 @@ def execute_single_download(
                                     fallback_stderr += f"\n{err_h}"
                                 if c_err_h and not completeness_err:
                                     completeness_err = c_err_h
+                        elif http_res and http_res.get("upstream_error"):
+                            upstream_dead_error = http_res["upstream_error"]
                 else:
                     extractor_targets: List[str] = []
                     if page_url and page_url != raw_url:
@@ -4671,6 +5278,8 @@ def execute_single_download(
                                     fallback_stderr += f"\n{err_h}"
                                 if c_err_h and not completeness_err:
                                     completeness_err = c_err_h
+                        elif http_res and http_res.get("upstream_error"):
+                            upstream_dead_error = http_res["upstream_error"]
                         if success:
                             break
 
@@ -4755,6 +5364,8 @@ def execute_single_download(
                 if not ok:
                     rejection_reasons.append(f"{f.name}: {reason}")
             err_msg = format_concise_error(completeness_err, primary_stderr, fallback_stderr, rejection_reasons)
+            if upstream_dead_error:
+                err_msg = upstream_dead_error
             # Universal 1-time handoff to non-Azure bare-metal alt runner (macos-15) on Azure CDN/IP blocks across ALL sites
             if _try_handoff_to_alt_runner(job_id, err_msg):
                 return
