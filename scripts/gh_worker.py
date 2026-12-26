@@ -1299,6 +1299,8 @@ def build_ytdlp_cmd(
     allow_unsafe_ext: bool = False,
     retries_override: Optional[int] = None,
     socket_timeout_override: Optional[int] = None,
+    concurrent_fragments: Optional[int] = None,
+    continue_partial: bool = False,
 ) -> List[str]:
     non_av1 = "[vcodec!*=?av01][vcodec!*=?av1][format_id!*=av1]"
     format_spec = (
@@ -1322,6 +1324,11 @@ def build_ytdlp_cmd(
 
     sock_to = str(socket_timeout_override or 20)
     retries_val = str(retries_override if retries_override is not None else (12 if is_manifest else 6))
+    frag_conns = (
+        str(max(1, min(32, int(concurrent_fragments))))
+        if concurrent_fragments is not None
+        else ("8" if is_manifest else "32")
+    )
     cmd = [
         sys.executable, "-m", "yt_dlp",
         "-f", format_spec,
@@ -1329,7 +1336,7 @@ def build_ytdlp_cmd(
         "--socket-timeout", sock_to,
         "--force-ipv4",
         "--abort-on-unavailable-fragments",
-        "--concurrent-fragments", "32",
+        "--concurrent-fragments", frag_conns,
         "--fragment-retries", "15",
         "--retries", retries_val,
         "--newline",
@@ -1338,6 +1345,8 @@ def build_ytdlp_cmd(
         "-P", job_dir,
         "-o", out_tmpl,
     ]
+    if continue_partial:
+        cmd.append("--continue")
 
     if use_aria2 and aria2_conns > 1 and not is_manifest and not is_single_use_php and shutil.which("aria2c"):
         conns = str(max(2, min(16, int(aria2_conns))))
@@ -1564,6 +1573,12 @@ def _is_zero_byte_connect_timeout(stderr_text: str, dl_stats: Dict[str, Any], jo
             "errorcode=6",
             "errorcode=19",
             "download aborted",
+            "failed to resolve",
+            "address family for hostname not supported",
+            "errno -9",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname provided",
         )
     ):
         return False
@@ -1751,10 +1766,12 @@ def _run_ytdlp_with_speed_ladder(
                 err_text = stderr_r
         return False, err_text, completeness_err
 
-    # Tier 1: 16 connections
+    # Tier 1: 16 connections (8 concurrent fragments for HLS manifests)
+    is_manifest_target = (urllib.parse.urlparse(target_url).path or "").lower().endswith((".m3u8", ".m3u", ".mpd"))
     cmd = build_ytdlp_cmd(
         target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
-        use_aria2=True, impersonate=impersonate, aria2_conns=16
+        use_aria2=True, impersonate=impersonate, aria2_conns=16,
+        concurrent_fragments=(8 if is_manifest_target else None),
     )
     used_downloader = "--downloader" in cmd
     dl_stats: Dict[str, Any] = {}
@@ -1762,6 +1779,7 @@ def _run_ytdlp_with_speed_ladder(
         cmd, job_id, initial_phase_detail,
         timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
     )
+    combined_stderr = stderr or ""
     if root_host and _is_http_429(stderr):
         report_host_cooldown(root_host, 60, "Rate limited (429)")
     if ret == 0:
@@ -1806,6 +1824,64 @@ def _run_ytdlp_with_speed_ladder(
                 cmd, job_id, proc_msg,
                 timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
             )
+            if stderr and stderr != combined_stderr:
+                combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
+            if root_host and _is_http_429(stderr):
+                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            if ret == 0:
+                return _verify_or_retry_single(cmd, stderr, dl_stats)
+            if _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir):
+                break
+
+    # Tier 2b: HLS manifest step-down + --continue resume ladder (8 -> 4 -> 1)
+    if (
+        ret != 0
+        and is_manifest_target
+        and not _is_non_downloader_ytdlp_error(stderr)
+        and not _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir)
+    ):
+        hls_tiers = (
+            (4, "retry_hls_4_frags", "Retrying HLS stream (4 fragments)...", "Downloading HLS stream (4 fragments)..."),
+            (1, "retry_hls_1_frag", "Retrying HLS stream (single fragment)...", "Downloading HLS stream (single fragment)..."),
+        )
+        for tier_idx, (frag_c, state_tag, detail_msg, proc_msg) in enumerate(hls_tiers):
+            if ret == 0 or _is_non_downloader_ytdlp_error(stderr):
+                break
+            err_low = (stderr or "").lower()
+            if _is_transient_rate_limit(stderr) or any(
+                tok in err_low
+                for tok in ("process stalled", "http error 429", "http error 503", "503 service", "too many requests")
+            ):
+                backoff_s = min(10, 4 * (tier_idx + 1))
+                call_api(f"/internal/update/{job_id}", {
+                    "phase_detail": f"HLS transient error — backing off {backoff_s}s..."
+                })
+                time.sleep(backoff_s)
+            # Clear only if job_dir contains nothing but tiny error responses; otherwise preserve .part/.ytdl for --continue
+            try:
+                cur_files = [f for f in pathlib.Path(job_dir).rglob("*") if f.is_file()]
+                if cur_files and all(f.stat().st_size < 1024 for f in cur_files):
+                    _clear_job_dir(job_dir)
+            except Exception:
+                pass
+            log_state(job_id, state_tag)
+            call_api(f"/internal/update/{job_id}", {
+                "speed_text": "",
+                "phase_detail": detail_msg
+            })
+            cmd = build_ytdlp_cmd(
+                target_url, job_dir, out_tmpl, target_height, user_agent, referer, cookies,
+                use_aria2=False, impersonate=impersonate,
+                concurrent_fragments=frag_c, continue_partial=True,
+                retries_override=15, socket_timeout_override=25,
+            )
+            dl_stats = {}
+            ret, stderr = run_process_with_heartbeat(
+                cmd, job_id, proc_msg,
+                timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
+            )
+            if stderr and stderr != combined_stderr:
+                combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
             if root_host and _is_http_429(stderr):
                 report_host_cooldown(root_host, 60, "Rate limited (429)")
             if ret == 0:
@@ -1826,12 +1902,14 @@ def _run_ytdlp_with_speed_ladder(
             cmd, job_id, "Retrying unusual extension stream...",
             timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
         )
+        if stderr and stderr != combined_stderr:
+            combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
         if root_host and _is_http_429(stderr):
             report_host_cooldown(root_host, 60, "Rate limited (429)")
         if ret == 0:
             return _verify_or_retry_single(cmd, stderr, dl_stats)
 
-    return False, stderr, completeness_err
+    return False, (stderr if stderr else combined_stderr), completeness_err
 
 
 def _infer_media_height_and_fps(text: str) -> Tuple[int, int]:
@@ -1877,7 +1955,7 @@ def _rank_media_candidate_key(height: int, url: str, eff_target: int, fps: int =
 
 _JUNK_EMBED_HOST_TOKENS = (
     "hcaptcha.com", "recaptcha.net", "google.com/recaptcha", "challenges.cloudflare.com",
-    "chaturbate.com", "dreamserve.dev", "vesexihutunujo",
+    "chaturbate.com", "dreamserve.dev", "vesexihutunujo", "bingebang.domains",
     "doubleclick", "googlesyndication", "exoclick", "juicyads",
     "tsyndicate", "trafficjunky", "adtng", "popads", "adsterra",
     "popcash", "propellerads", "hilltopads", "clickadu", "monetag", "admaven",
@@ -2990,11 +3068,13 @@ def download_eporner_via_edge_relay(
         "phase_detail": "CDN blocked on Azure — routing via Edge relay..."
     })
 
-    edge_regions = ("eu-west-3", "eu-central-1", "eu-west-1", "")
+    edge_regions = ("", "eu-west-3", "eu-central-1", "eu-west-1")
+    sticky_region: Optional[str] = None
+    region_idx = 0
     for _attempt in range(max_attempts):
         if total_bytes > 0 and downloaded >= total_bytes:
             break
-        if consecutive_connect_fails >= 3:
+        if consecutive_connect_fails >= len(edge_regions):
             break
 
         payload: Dict[str, Any] = {
@@ -3009,7 +3089,11 @@ def download_eporner_via_edge_relay(
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0",
         }
-        reg = edge_regions[_attempt % len(edge_regions)]
+        if sticky_region is not None:
+            reg = sticky_region
+        else:
+            reg = edge_regions[region_idx % len(edge_regions)]
+            region_idx += 1
         if reg and not os.environ.get("EPORNER_RELAY_URL", "").strip():
             req_headers["x-region"] = reg
 
@@ -3023,6 +3107,7 @@ def download_eporner_via_edge_relay(
             with urllib.request.urlopen(req, timeout=25) as resp:
                 if resp.status not in (200, 206):
                     last_err = f"Relay HTTP {resp.status}"
+                    sticky_region = None
                     consecutive_connect_fails += 1
                     time.sleep(1.0)
                     continue
@@ -3078,11 +3163,14 @@ def download_eporner_via_edge_relay(
                         if (now - pass_start) >= 110.0 and total_bytes > 0 and downloaded < total_bytes:
                             break
 
+                if got_bytes_this_pass > 0:
+                    sticky_region = reg
                 if total_bytes > 0 and downloaded >= total_bytes:
                     break
                 if total_bytes == 0 and got_bytes_this_pass > 50 * 1024:
                     break
                 if got_bytes_this_pass == 0:
+                    sticky_region = None
                     consecutive_connect_fails += 1
                     time.sleep(1.0)
         except ControlAbort:
@@ -3093,10 +3181,12 @@ def download_eporner_via_edge_relay(
             except Exception:
                 err_body = ""
             last_err = f"Relay HTTP {he.code}: {err_body}"
+            sticky_region = None
             consecutive_connect_fails += 1
             time.sleep(1.0)
         except Exception as exc:
             last_err = f"Relay error: {exc}"
+            sticky_region = None
             if downloaded == 0:
                 consecutive_connect_fails += 1
             time.sleep(1.0)
@@ -3116,11 +3206,28 @@ def format_concise_error(
     completeness_err: str,
     primary_stderr: str,
     fallback_stderr: str,
-    rejection_reasons: List[str]
+    rejection_reasons: List[str],
+    download_succeeded: bool = False,
 ) -> str:
     if completeness_err:
         return sanitize_text(completeness_err)[:380]
-    if rejection_reasons:
+
+    temp_ext_markers = (
+        "forbidden file extension: .part",
+        "forbidden file extension: .ytdl",
+        "forbidden file extension: .aria2",
+        "forbidden file extension: .tmp",
+    )
+    only_temp_rejections = bool(rejection_reasons) and all(
+        any(tok in r.lower() for tok in temp_ext_markers)
+        for r in rejection_reasons
+    )
+    has_stderr = bool((primary_stderr or "").strip() or (fallback_stderr or "").strip())
+
+    if rejection_reasons and (
+        download_succeeded
+        or (not only_temp_rejections and not has_stderr)
+    ):
         return sanitize_text(f"Rejected invalid download: {'; '.join(rejection_reasons[:2])}")[:380]
 
     def _strip_boilerplate(line_txt: str) -> str:
@@ -3137,6 +3244,11 @@ def format_concise_error(
             flags=re.IGNORECASE
         )
         return cleaned.strip()
+
+    def _cap_line(ln: str, max_len: int = 220) -> str:
+        if len(ln) <= max_len:
+            return ln
+        return ln[: max_len - 3].rstrip(" |,.;:-") + "..."
 
     def _extract_error_lines(text: str) -> List[str]:
         if not text:
@@ -3157,22 +3269,37 @@ def format_concise_error(
                 or "stalled" in low
                 or "timed out" in low
                 or "truncated" in low
+                or "relay http" in low
+                or "relay error" in low
+                or "failed to resolve" in low
+                or "unable to download" in low
+                or "fragment" in low
+                or "errorcode=" in low
+                or "connection reset" in low
+                or "giving up after" in low
+                or "address family" in low
             ):
-                if ln not in out:
-                    out.append(ln)
+                capped = _cap_line(ln, 220)
+                if capped not in out:
+                    out.append(capped)
         return out
 
-    lines = _extract_error_lines(primary_stderr)
-    for ln in _extract_error_lines(fallback_stderr):
-        if ln not in lines:
-            lines.append(ln)
+    primary_lines = _extract_error_lines(primary_stderr)
+    fallback_lines = [ln for ln in _extract_error_lines(fallback_stderr) if ln not in primary_lines]
+
+    if primary_lines and fallback_lines:
+        lines = [primary_lines[0], fallback_lines[-1]]
+    else:
+        lines = primary_lines + fallback_lines
 
     if not lines:
         combined = (primary_stderr or fallback_stderr or "").strip()
         if not combined:
+            if rejection_reasons:
+                return sanitize_text(f"Rejected invalid download: {'; '.join(rejection_reasons[:2])}")[:380]
             return "Download failed"
         cand_lines = [
-            _strip_boilerplate(ln.strip()) for ln in combined.splitlines()
+            _cap_line(_strip_boilerplate(ln.strip()), 220) for ln in combined.splitlines()
             if _strip_boilerplate(ln.strip())
             and "please consider loading cookies from a file or browser instead" not in ln.lower()
             and "passing cookies as a header is a potential security risk" not in ln.lower()
@@ -3182,6 +3309,14 @@ def format_concise_error(
     joined = sanitize_text(" | ".join(lines))
     if len(joined) <= 380:
         return joined
+    if len(lines) == 2:
+        p_part = sanitize_text(lines[0])
+        f_part = sanitize_text(lines[1])
+        budget_f = min(len(f_part), 185)
+        budget_p = max(120, 380 - 3 - budget_f)
+        p_trim = p_part if len(p_part) <= budget_p else p_part[: budget_p - 3].rstrip(" |,.;:-") + "..."
+        f_trim = f_part if len(f_part) <= budget_f else f_part[: budget_f - 3].rstrip(" |,.;:-") + "..."
+        return f"{p_trim} | {f_trim}"[:380]
     trimmed = joined[:380]
     cut = max(trimmed.rfind(" | "), trimmed.rfind(" "))
     if cut >= 120:
@@ -5822,12 +5957,19 @@ def execute_single_download(
                 ok, reason = is_valid_upload_candidate(f, plugin, expected_is_direct_doc)
                 if not ok:
                     rejection_reasons.append(f"{f.name}: {reason}")
-            err_msg = format_concise_error(completeness_err, primary_stderr, fallback_stderr, rejection_reasons)
+            err_msg = format_concise_error(
+                completeness_err, primary_stderr, fallback_stderr, rejection_reasons,
+                download_succeeded=success,
+            )
             if upstream_dead_error:
                 err_msg = upstream_dead_error
             # Universal 1-time handoff to non-Azure bare-metal alt runner (macos-15) on Azure CDN/IP blocks across ALL sites
-            if _try_handoff_to_alt_runner(job_id, err_msg):
-                return
+            if not upstream_dead_error:
+                handoff_probe_text = "\n".join(
+                    x for x in (err_msg, fallback_stderr[-1500:], primary_stderr[-1500:]) if x
+                )
+                if _try_handoff_to_alt_runner(job_id, handoff_probe_text):
+                    return
             raise RuntimeError(err_msg)
 
         target_file = max(downloaded_files, key=lambda f: f.stat().st_size)
@@ -6074,10 +6216,24 @@ def _should_handoff_to_alt_runner(err_text: str) -> bool:
         "handshake",
         "ssl",
         "relay http 502",
+        "relay error",
+        "failed to resolve",
+        "address family",
+        "errno -9",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "process stalled",
+        "unable to download video data",
+        "giving up after",
         "http error 403",
         "http error 429",
         "too many requests",
+        "http error 502",
         "http error 503",
+        "http error 504",
+        "http error 520",
+        "http error 522",
+        "http error 524",
         "service unavailable",
         "unable to extract hash",
         "authorization failed",
