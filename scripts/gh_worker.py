@@ -252,10 +252,19 @@ _HTTP_503_RE = re.compile(
     r'(?:http\s+error\s+503|status(?:\s+code)?[:=\s]+503|errorcode=22[^0-9\n]*503|\b503\s+service\s+unavailable)',
     re.IGNORECASE,
 )
+_HOST_OVERLOAD_RE = re.compile(
+    r'(?:http\s+error\s+(?:503|509)|status(?:\s+code)?[:=\s]+(?:503|509)|\b503\s+service\s+unavailable|'
+    r'bandwidth\s+limit\s+exceeded|too\s+many\s+connections|rate[\s_-]*limit(?:ed)?|slow\s+down)',
+    re.IGNORECASE,
+)
 
 
 def _is_http_429(text: str) -> bool:
     return bool(text and _HTTP_429_RE.search(text))
+
+
+def _is_host_overload(text: str) -> bool:
+    return bool(text and _HOST_OVERLOAD_RE.search(text))
 
 
 def _is_transient_rate_limit(text: str) -> bool:
@@ -271,6 +280,15 @@ def report_host_cooldown(host: str, seconds: int = 60, reason: str = "") -> None
         })
     except Exception:
         pass
+
+
+def maybe_report_host_cooldown(root_host: str, err_text: str) -> None:
+    if not root_host or not err_text:
+        return
+    if _is_http_429(err_text):
+        report_host_cooldown(root_host, 60, "Rate limited (429)")
+    elif _is_host_overload(err_text):
+        report_host_cooldown(root_host, 30, "Origin overloaded (503/rate-limit)")
 
 
 class GoogleDriveUploader:
@@ -1747,8 +1765,7 @@ def _run_ytdlp_with_speed_ladder(
                 cmd_retry, job_id, "Downloading via yt-dlp (standard connection)...",
                 timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats_retry
             )
-            if root_host and _is_http_429(stderr_r):
-                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            maybe_report_host_cooldown(root_host, stderr_r)
             if ret_r == 0:
                 cand_r, reason_r = _select_complete_candidate(
                     job_dir, plugin, expected_is_direct_doc,
@@ -1780,8 +1797,7 @@ def _run_ytdlp_with_speed_ladder(
         timeout_sec=timeout_sec, watch_dir=job_dir, stats_out=dl_stats
     )
     combined_stderr = stderr or ""
-    if root_host and _is_http_429(stderr):
-        report_host_cooldown(root_host, 60, "Rate limited (429)")
+    maybe_report_host_cooldown(root_host, stderr)
     if ret == 0:
         return _verify_or_retry_single(cmd, stderr, dl_stats)
 
@@ -1826,8 +1842,7 @@ def _run_ytdlp_with_speed_ladder(
             )
             if stderr and stderr != combined_stderr:
                 combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
-            if root_host and _is_http_429(stderr):
-                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            maybe_report_host_cooldown(root_host, stderr)
             if ret == 0:
                 return _verify_or_retry_single(cmd, stderr, dl_stats)
             if _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir):
@@ -1882,8 +1897,7 @@ def _run_ytdlp_with_speed_ladder(
             )
             if stderr and stderr != combined_stderr:
                 combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
-            if root_host and _is_http_429(stderr):
-                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            maybe_report_host_cooldown(root_host, stderr)
             if ret == 0:
                 return _verify_or_retry_single(cmd, stderr, dl_stats)
             if _is_zero_byte_connect_timeout(stderr, dl_stats, job_dir):
@@ -1904,8 +1918,7 @@ def _run_ytdlp_with_speed_ladder(
         )
         if stderr and stderr != combined_stderr:
             combined_stderr = f"{combined_stderr}\n{stderr}".strip() if combined_stderr else stderr
-        if root_host and _is_http_429(stderr):
-            report_host_cooldown(root_host, 60, "Rate limited (429)")
+        maybe_report_host_cooldown(root_host, stderr)
         if ret == 0:
             return _verify_or_retry_single(cmd, stderr, dl_stats)
 
@@ -3035,21 +3048,55 @@ def _resolve_host_ip_safe(host: str) -> str:
         return ""
 
 
-def download_eporner_via_edge_relay(
-    video_id: str,
+_RELAYABLE_DIRECT_EXTS = (
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".avi", ".flv",
+    ".zip", ".rar", ".7z", ".tar", ".gz",
+    ".mp3", ".m4a", ".flac", ".wav", ".pdf",
+)
+
+
+def _is_relayable_direct_url(url_str: str) -> bool:
+    if not url_str or not isinstance(url_str, str):
+        return False
+    u = url_str.strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    path_low = (parsed.path or "").lower()
+    if path_low.endswith((".m3u8", ".m3u", ".mpd")):
+        return False
+    if not is_ssrf_safe_url(u):
+        return False
+    if path_low.endswith(_RELAYABLE_DIRECT_EXTS):
+        return True
+    full_low = u.lower()
+    return any(
+        tok in full_low
+        for tok in ("/get_file/", "/get_video/", "/get_stream/", "/dload/", "/download/", "/files/", "token=", "expiry=", "md5=")
+    )
+
+
+def _stream_via_edge_relay(
+    relay_url: str,
+    base_payload: Dict[str, Any],
     job_dir: str,
     preferred_name: str,
     job_id: str,
-    target_height: int = 1080,
+    state_tag: str = "edge_media_relay",
+    default_ext: str = ".mp4",
+    custom_relay_env_set: bool = False,
 ) -> Tuple[bool, str]:
-    """Fallback-only resumable streaming relay for Azure-blackholed Eporner storage nodes."""
-    relay_url = os.environ.get("EPORNER_RELAY_URL", "").strip() or (f"{WORKER_URL}/internal/eporner_stream" if WORKER_URL else "")
-    if not relay_url or not video_id or not API_SECRET:
+    """Shared sticky-region resumable streaming relay for Azure-blackholed origins."""
+    if not relay_url or not API_SECRET:
         return False, "Edge relay not configured"
 
-    sanitized_pref = sanitize_filename(preferred_name or f"eporner_{video_id}")
-    if not sanitized_pref.lower().endswith(".mp4"):
-        sanitized_pref = f"{_strip_media_ext(sanitized_pref) or f'eporner_{video_id}'}.mp4"
+    sanitized_pref = sanitize_filename(preferred_name or f"media_{job_id[:8]}")
+    if not any(sanitized_pref.lower().endswith(ext) for ext in _RELAYABLE_DIRECT_EXTS):
+        stem = _strip_media_ext(sanitized_pref) or f"media_{job_id[:8]}"
+        sanitized_pref = f"{stem}{default_ext}"
     target_path = pathlib.Path(job_dir) / sanitized_pref
     _clear_job_dir(job_dir)
 
@@ -3059,7 +3106,7 @@ def download_eporner_via_edge_relay(
     consecutive_connect_fails = 0
     last_err = ""
 
-    log_state(job_id, "eporner_edge_relay")
+    log_state(job_id, state_tag)
     call_api(f"/internal/update/{job_id}", {
         "progress": 0.0,
         "downloaded_bytes": 0,
@@ -3077,10 +3124,7 @@ def download_eporner_via_edge_relay(
         if consecutive_connect_fails >= len(edge_regions):
             break
 
-        payload: Dict[str, Any] = {
-            "video_id": video_id,
-            "target_height": target_height,
-        }
+        payload = dict(base_payload)
         if downloaded > 0:
             payload["range"] = f"bytes={downloaded}-"
 
@@ -3094,7 +3138,7 @@ def download_eporner_via_edge_relay(
         else:
             reg = edge_regions[region_idx % len(edge_regions)]
             region_idx += 1
-        if reg and not os.environ.get("EPORNER_RELAY_URL", "").strip():
+        if reg and not custom_relay_env_set:
             req_headers["x-region"] = reg
 
         req = urllib.request.Request(
@@ -3200,6 +3244,64 @@ def download_eporner_via_edge_relay(
 
     _clear_job_dir(job_dir)
     return False, last_err or "Edge relay download failed"
+
+
+def download_eporner_via_edge_relay(
+    video_id: str,
+    job_dir: str,
+    preferred_name: str,
+    job_id: str,
+    target_height: int = 1080,
+) -> Tuple[bool, str]:
+    """Fallback-only resumable streaming relay for Azure-blackholed Eporner storage nodes."""
+    custom_env = os.environ.get("EPORNER_RELAY_URL", "").strip()
+    relay_url = custom_env or (f"{WORKER_URL}/internal/eporner_stream" if WORKER_URL else "")
+    if not video_id:
+        return False, "Missing Eporner video_id"
+    return _stream_via_edge_relay(
+        relay_url=relay_url,
+        base_payload={"video_id": video_id, "target_height": target_height},
+        job_dir=job_dir,
+        preferred_name=(preferred_name or f"eporner_{video_id}"),
+        job_id=job_id,
+        state_tag="eporner_edge_relay",
+        default_ext=".mp4",
+        custom_relay_env_set=bool(custom_env),
+    )
+
+
+def download_url_via_edge_relay(
+    target_url: str,
+    job_dir: str,
+    preferred_name: str,
+    job_id: str,
+    referer: Optional[str] = None,
+    cookies: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Universal fallback-only streaming relay for Azure-blackholed direct media/file URLs."""
+    relay_url = f"{WORKER_URL}/internal/media_stream" if WORKER_URL else ""
+    if not relay_url or not target_url:
+        return False, "Edge media relay not configured"
+    if not _is_relayable_direct_url(target_url):
+        return False, "URL not eligible for Edge media relay"
+    payload: Dict[str, Any] = {"url": target_url}
+    if referer:
+        payload["referer"] = referer
+    if cookies:
+        payload["cookies"] = cookies
+    if user_agent:
+        payload["user_agent"] = user_agent
+    return _stream_via_edge_relay(
+        relay_url=relay_url,
+        base_payload=payload,
+        job_dir=job_dir,
+        preferred_name=(preferred_name or f"media_{job_id[:8]}"),
+        job_id=job_id,
+        state_tag="edge_media_relay",
+        default_ext=".mp4",
+        custom_relay_env_set=False,
+    )
 
 
 def format_concise_error(
@@ -4712,8 +4814,8 @@ def download_direct_with_aria2_or_curl(
                     if ok_comp:
                         return True
             else:
-                if root_host and _is_http_429(stderr_a2):
-                    report_host_cooldown(root_host, 60, "Rate limited (429)")
+                if root_host:
+                    maybe_report_host_cooldown(root_host, stderr_a2)
                 is_rl = _is_transient_rate_limit(stderr_a2)
                 is_expired = bool(re.search(r'(?:status(?:\s+code)?[:=\s]+(?:403|410)|errorcode=22)', stderr_a2 or "", re.I))
                 if is_rl:
@@ -4768,8 +4870,11 @@ def download_direct_with_aria2_or_curl(
             cffi_used = True
             try:
                 sc = int(getattr(cffi_resp, "status_code", 0) or 0)
-                if sc == 429 and root_host:
-                    report_host_cooldown(root_host, 60, "Rate limited (429)")
+                if root_host:
+                    if sc == 429:
+                        report_host_cooldown(root_host, 60, "Rate limited (429)")
+                    elif sc in (503, 509):
+                        report_host_cooldown(root_host, 30, f"Origin overloaded ({sc})")
                 if sc == 416 and tot_len > 0 and dl_bytes >= tot_len:
                     break
                 if sc in (403, 410, 429, 503) and u_attempt < 3:
@@ -4917,8 +5022,11 @@ def download_direct_with_aria2_or_curl(
                         continue
                     break
         except urllib.error.HTTPError as he:
-            if he.code == 429 and root_host:
-                report_host_cooldown(root_host, 60, "Rate limited (429)")
+            if root_host:
+                if he.code == 429:
+                    report_host_cooldown(root_host, 60, "Rate limited (429)")
+                elif he.code in (503, 509):
+                    report_host_cooldown(root_host, 30, f"Origin overloaded ({he.code})")
             if he.code == 416 and tot_len > 0 and dl_bytes >= tot_len:
                 break
             if u_attempt < 3 and he.code in (403, 410, 429, 503):
@@ -4941,6 +5049,14 @@ def download_direct_with_aria2_or_curl(
         return True
 
     _clear_job_dir(job_dir)
+    # Universal 0-byte Edge relay fallback for direct media/file hosts blocked on Azure
+    if dl_bytes < 50 * 1024 and _is_relayable_direct_url(cur_url):
+        ok_rel, _ = download_url_via_edge_relay(
+            cur_url, job_dir, target_fn, job_id,
+            referer=cur_referer, cookies=cookies, user_agent=ua,
+        )
+        if ok_rel:
+            return True
     return False
 
 
@@ -5389,6 +5505,11 @@ def execute_single_download(
             skip_primary_ytdlp = False
             tried_http_page_resolve = False
             upstream_dead_error = ""
+            last_direct_candidate: Optional[Tuple[str, Optional[str], Optional[str], Optional[str]]] = (
+                (raw_url, primary_ref, primary_cookies, primary_ua)
+                if _is_relayable_direct_url(raw_url)
+                else None
+            )
 
             # Native-first HTTPS Eporner /xhr/video/ resolver (skips yt-dlp EpornerIE hash failures on Azure!)
             ep_direct_timed_out = False
@@ -5756,6 +5877,8 @@ def execute_single_download(
                         if http_res and http_res.get("urls"):
                             for cand_u in http_res["urls"][:2]:
                                 _clear_job_dir(job_dir)
+                                if _is_relayable_direct_url(cand_u):
+                                    last_direct_candidate = (cand_u, http_res["referer"], (http_res.get("cookies") or None), None)
                                 call_api(f"/internal/update/{job_id}", {
                                     "progress": 0.0,
                                     "downloaded_bytes": 0,
@@ -5844,6 +5967,8 @@ def execute_single_download(
                         if http_res and http_res.get("urls"):
                             for cand_u in http_res["urls"][:2]:
                                 _clear_job_dir(job_dir)
+                                if _is_relayable_direct_url(cand_u):
+                                    last_direct_candidate = (cand_u, http_res["referer"], (http_res.get("cookies") or None), None)
                                 call_api(f"/internal/update/{job_id}", {
                                     "progress": 0.0,
                                     "downloaded_bytes": 0,
@@ -5927,11 +6052,14 @@ def execute_single_download(
                         if not cand_url:
                             continue
                         _clear_job_dir(job_dir)
+                        cand_ref = entry.get("referer") or pw_ref
+                        if _is_relayable_direct_url(cand_url):
+                            last_direct_candidate = (cand_url, cand_ref, pw_cook, pw_ua)
                         ok_pw, err_pw, c_err_pw = _run_ytdlp_with_speed_ladder(
                             cand_url, job_dir, out_tmpl, job_id, plugin, expected_is_direct_doc,
                             target_height=effective_target_height,
                             user_agent=pw_ua,
-                            referer=(entry.get("referer") or pw_ref),
+                            referer=cand_ref,
                             cookies=pw_cook,
                             timeout_sec=900.0,
                             initial_phase_detail="Downloading resolved stream...",
@@ -5947,6 +6075,25 @@ def execute_single_download(
                             fallback_stderr += f"\n{err_pw}"
                         if c_err_pw and not completeness_err:
                             completeness_err = c_err_pw
+
+        # Universal 0-byte Edge relay fallback for direct non-manifest URLs blocked on Azure
+        if (
+            not success
+            and not upstream_dead_error
+            and not is_eporner_page
+            and last_direct_candidate is not None
+        ):
+            combined_probe = f"{primary_stderr}\n{fallback_stderr}"
+            if _is_zero_byte_connect_timeout(combined_probe, {}, job_dir) or "http error 403" in combined_probe.lower():
+                d_url, d_ref, d_cook, d_ua = last_direct_candidate
+                ok_rel, err_rel = download_url_via_edge_relay(
+                    d_url, job_dir, safe_name, job_id,
+                    referer=d_ref, cookies=d_cook, user_agent=d_ua,
+                )
+                if ok_rel:
+                    success = True
+                elif err_rel:
+                    fallback_stderr += f"\n{err_rel}"
 
         _normalize_unusual_video_ext(job_dir)
         downloaded_files = valid_upload_candidates(job_dir, plugin, expected_is_direct_doc)
